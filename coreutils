@@ -1,0 +1,751 @@
+
+#!/usr/bin/env python3
+# Py-Coreutils
+# Version: 0.1.0
+# Minimum Python: 3.8
+# BusyBox-inspired multicall utility
+
+import os
+import sys
+import stat
+import time
+import re
+import pwd
+import grp
+from datetime import datetime
+from collections import deque
+
+VERSION = "0.1.0"
+PROGRAM = "pycoreutils"
+
+# --------------------------------------------------
+# Common helpers
+# --------------------------------------------------
+
+def error(message):
+    print("{}: {}".format(PROGRAM, message), file=sys.stderr)
+
+
+def usage(message):
+    print("{}: {}".format(PROGRAM, message), file=sys.stderr)
+    return 2
+
+
+def human_size(size):
+    units = ["B", "K", "M", "G", "T", "P"]
+    size = float(size)
+
+    for unit in units:
+        if size < 1024 or unit == units[-1]:
+            return "{:.1f}{}".format(size, unit)
+        size /= 1024
+
+    return str(size)
+
+
+def read_file(filename):
+    if filename == "-":
+        return sys.stdin.buffer.read()
+
+    with open(filename, "rb") as file:
+        return file.read()
+
+
+def output_bytes(data):
+    sys.stdout.buffer.write(data)
+    sys.stdout.buffer.flush()
+
+
+def parse_number(value):
+    try:
+        return int(value)
+    except ValueError:
+        raise ValueError("invalid number: {}".format(value))
+
+
+def parse_escape(text, echo_mode=False):
+    """Interpret common backslash escape sequences."""
+    result = []
+    i = 0
+
+    escapes = {
+        "a": "\a",
+        "b": "\b",
+        "e": "\x1b",
+        "f": "\f",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+        "v": "\v",
+        "\\": "\\",
+    }
+
+    while i < len(text):
+        if text[i] != "\\" or i + 1 >= len(text):
+            result.append(text[i])
+            i += 1
+            continue
+
+        i += 1
+        char = text[i]
+
+        if char in escapes:
+            result.append(escapes[char])
+            i += 1
+        elif char == "c":
+            return "".join(result), True
+        elif char == "x":
+            match = re.match(r"[0-9a-fA-F]{1,2}", text[i + 1:])
+            if match:
+                result.append(chr(int(match.group(0), 16)))
+                i += 1 + len(match.group(0))
+            else:
+                result.append("\\x")
+                i += 1
+        elif char in "01234567":
+            match = re.match(r"[0-7]{1,3}", text[i:])
+            result.append(chr(int(match.group(0), 8)))
+            i += len(match.group(0))
+        else:
+            result.append("\\" + char)
+            i += 1
+
+    return "".join(result), False
+
+
+# --------------------------------------------------
+# echo
+# --------------------------------------------------
+
+def applet_echo(args):
+    newline = True
+    escapes = False
+    index = 0
+
+    while index < len(args) and args[index].startswith("-"):
+        option = args[index]
+
+        if option == "--":
+            index += 1
+            break
+        elif option == "-n":
+            newline = False
+        elif option == "-e":
+            escapes = True
+        elif option == "-E":
+            escapes = False
+        else:
+            break
+
+        index += 1
+
+    text = " ".join(args[index:])
+
+    if escapes:
+        text, stop = parse_escape(text)
+        if stop:
+            newline = False
+
+    sys.stdout.write(text)
+
+    if newline:
+        sys.stdout.write("\n")
+
+    sys.stdout.flush()
+    return 0
+
+
+# --------------------------------------------------
+# ls
+# --------------------------------------------------
+
+def applet_ls(args):
+    show_all = False
+    long_format = False
+    human = False
+    recursive = False
+    paths = []
+
+    for arg in args:
+        if arg == "--":
+            paths.extend(args[args.index(arg) + 1:])
+            break
+        elif arg.startswith("-") and arg != "-":
+            for option in arg[1:]:
+                if option == "a":
+                    show_all = True
+                elif option == "l":
+                    long_format = True
+                elif option == "h":
+                    human = True
+                elif option == "R":
+                    recursive = True
+                elif option == "1":
+                    pass
+                else:
+                    return usage("ls: invalid option -- '{}'".format(option))
+        else:
+            paths.append(arg)
+
+    if not paths:
+        paths = ["."]
+
+    exit_code = 0
+    visited = set()
+    multiple = len(paths) > 1
+
+    def display(path, show_header=False):
+        nonlocal exit_code
+
+        try:
+            if os.path.isdir(path):
+                identity = os.path.realpath(path)
+
+                if identity in visited:
+                    return
+
+                visited.add(identity)
+
+                entries = sorted(os.scandir(path), key=lambda x: x.name)
+
+                if show_header:
+                    print("{}:".format(path))
+
+                visible = [
+                    entry for entry in entries
+                    if show_all or not entry.name.startswith(".")
+                ]
+
+                if long_format:
+                    for entry in visible:
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                            mode = stat.filemode(info.st_mode)
+                            size = human_size(info.st_size) if human else str(info.st_size)
+                            date = datetime.fromtimestamp(info.st_mtime).strftime("%b %d %H:%M")
+                            print("{} {:>3} {:>8} {}".format(
+                                mode, info.st_nlink, size, date
+                            ), entry.name)
+                        except OSError as exc:
+                            error("{}: {}".format(entry.path, exc))
+                            exit_code = 1
+                else:
+                    for entry in visible:
+                        name = entry.name
+                        if entry.is_dir(follow_symlinks=False):
+                            name += "/"
+                        print(name)
+
+                if recursive:
+                    for entry in entries:
+                        if entry.is_dir(follow_symlinks=False):
+                            if entry.name not in (".", ".."):
+                                print()
+                                display(entry.path, True)
+
+            else:
+                if long_format:
+                    info = os.lstat(path)
+                    print("{} {:>3} {:>8} {}".format(
+                        stat.filemode(info.st_mode),
+                        info.st_nlink,
+                        human_size(info.st_size) if human else info.st_size,
+                        datetime.fromtimestamp(info.st_mtime).strftime("%b %d %H:%M")
+                    ), path)
+                else:
+                    print(path)
+
+        except OSError as exc:
+            error("{}: {}".format(path, exc))
+            exit_code = 1
+
+    for path in paths:
+        display(path, multiple or recursive)
+
+    return exit_code
+
+
+# --------------------------------------------------
+# printf
+# --------------------------------------------------
+
+def applet_printf(args):
+    if not args:
+        return usage("printf: missing format string")
+
+    fmt = args[0]
+    values = args[1:]
+
+    output = []
+    index = 0
+    arg_index = 0
+    stop = False
+
+    pattern = re.compile(
+        r"%(?:[-+#0 ]*)(?:\d+|\*)?(?:\.(?:\d+|\*))?"
+        r"(?:hh|h|ll|l|L)?([diuoxXfFeEgGscb%])"
+    )
+
+    def convert(spec, value):
+        try:
+            if spec == "s":
+                return str(value)
+            if spec == "c":
+                return str(value)[:1]
+            if spec == "b":
+                return parse_escape(str(value))[0]
+            if spec in "diu":
+                return str(int(value, 0) if isinstance(value, str) else int(value))
+            if spec in "oxX":
+                number = int(value)
+                return format(number, spec)
+            if spec in "fFeEgG":
+                return format(float(value), spec)
+        except (ValueError, TypeError, OverflowError):
+            error("printf: invalid conversion: {}".format(value))
+            return "0"
+
+        return str(value)
+
+    # Reuse the format string while arguments remain.
+    while True:
+        before = arg_index
+        pos = 0
+
+        while pos < len(fmt):
+            if fmt[pos] == "\\":
+                escaped, stopped = parse_escape(fmt[pos:])
+                output.append(escaped)
+                stop = stopped
+                break
+
+            if fmt[pos] != "%":
+                output.append(fmt[pos])
+                pos += 1
+                continue
+
+            match = pattern.match(fmt, pos)
+
+            if not match:
+                output.append("%")
+                pos += 1
+                continue
+
+            spec = match.group(1)
+            token = match.group(0)
+            pos = match.end()
+
+            if spec == "%":
+                output.append("%")
+                continue
+
+            if spec == "b" and arg_index >= len(values):
+                value = ""
+            elif arg_index < len(values):
+                value = values[arg_index]
+            else:
+                value = "0" if spec in "diuoxXfFeEgG" else ""
+
+            if arg_index < len(values):
+                arg_index += 1
+
+            if spec == "b":
+                converted, stopped = parse_escape(str(value))
+                output.append(converted)
+                if stopped:
+                    stop = True
+                    break
+                continue
+
+            # Handle width and precision through Python formatting.
+            py_spec = token[1:]
+            py_spec = re.sub(r"(hh|ll|h|l|L)", "", py_spec)
+            py_spec = py_spec[:-1]
+
+            try:
+                if "*" in py_spec:
+                    # Dynamic width/precision is handled separately
+                    # in a future compatibility update.
+                    raise ValueError("dynamic width is not supported yet")
+
+                if spec in "diuoxX":
+                    converted = int(value, 0) if isinstance(value, str) else int(value)
+                elif spec in "fFeEgG":
+                    converted = float(value)
+                else:
+                    converted = str(value)
+
+                output.append(format(converted, py_spec + spec))
+
+            except (ValueError, TypeError, OverflowError):
+                error("printf: invalid format or argument")
+                return 1
+
+        if stop or arg_index >= len(values) or arg_index == before:
+            break
+
+    sys.stdout.write("".join(output))
+    sys.stdout.flush()
+    return 0
+
+
+# --------------------------------------------------
+# cat
+# --------------------------------------------------
+
+def applet_cat(args):
+    number = False
+    nonblank = False
+    squeeze = False
+    files = []
+
+    for arg in args:
+        if arg == "--":
+            files.extend(args[args.index(arg) + 1:])
+            break
+        elif arg == "-n":
+            number = True
+        elif arg == "-b":
+            nonblank = True
+            number = True
+        elif arg == "-s":
+            squeeze = True
+        elif arg.startswith("-") and arg != "-":
+            return usage("cat: invalid option: {}".format(arg))
+        else:
+            files.append(arg)
+
+    if not files:
+        files = ["-"]
+
+    line_number = 1
+    previous_blank = False
+    exit_code = 0
+
+    for filename in files:
+        try:
+            data = read_file(filename)
+
+            if not number and not squeeze:
+                output_bytes(data)
+                continue
+
+            lines = data.splitlines(keepends=True)
+
+            for line in lines:
+                blank = line in (b"\n", b"\r\n", b"\r", b"")
+
+                if squeeze and blank and previous_blank:
+                    continue
+
+                if number and (not nonblank or not blank):
+                    prefix = "{:6}\t".format(line_number).encode()
+                    output_bytes(prefix)
+
+                output_bytes(line)
+
+                if number and (not nonblank or not blank):
+                    line_number += 1
+
+                previous_blank = blank
+
+        except OSError as exc:
+            error("{}: {}".format(filename, exc))
+            exit_code = 1
+
+    return exit_code
+
+
+# --------------------------------------------------
+# head and tail
+# --------------------------------------------------
+
+def parse_count(args, default=10):
+    count = default
+    mode = "lines"
+    files = []
+    index = 0
+
+    while index < len(args):
+        arg = args[index]
+
+        if arg in ("-n", "--lines", "-c", "--bytes"):
+            mode = "lines" if arg in ("-n", "--lines") else "bytes"
+            index += 1
+
+            if index >= len(args):
+                raise ValueError("missing count")
+
+            count = parse_number(args[index])
+
+        elif arg.startswith("-") and len(arg) > 1 and arg[1:].lstrip("+-").isdigit():
+            count = parse_number(arg[1:])
+
+        elif arg.startswith("+") and arg[1:].isdigit():
+            count = -parse_number(arg[1:]) + 1
+
+        elif arg.startswith("-") and arg != "-":
+            raise ValueError("invalid option: {}".format(arg))
+
+        else:
+            files.append(arg)
+
+        index += 1
+
+    return count, mode, files
+
+
+def applet_head(args):
+    try:
+        count, mode, files = parse_count(args)
+    except ValueError as exc:
+        return usage(str(exc))
+
+    if not files:
+        files = ["-"]
+
+    exit_code = 0
+    multiple = len(files) > 1
+
+    for filename in files:
+        try:
+            data = read_file(filename)
+
+            if mode == "bytes":
+                result = data[:count] if count >= 0 else data[:max(0, len(data) + count)]
+            else:
+                lines = data.splitlines(keepends=True)
+                result = b"".join(lines[:count] if count >= 0 else lines[:max(0, len(lines) + count)])
+
+            if multiple:
+                print("==> {} <==".format(filename))
+
+            output_bytes(result)
+
+            if multiple:
+                print()
+
+        except OSError as exc:
+            error("{}: {}".format(filename, exc))
+            exit_code = 1
+
+    return exit_code
+
+
+def applet_tail(args):
+    try:
+        count, mode, files = parse_count(args)
+    except ValueError as exc:
+        return usage(str(exc))
+
+    if not files:
+        files = ["-"]
+
+    exit_code = 0
+    multiple = len(files) > 1
+
+    for filename in files:
+        try:
+            data = read_file(filename)
+
+            if mode == "bytes":
+                result = data[-count:] if count >= 0 and count else (
+                    b"" if count == 0 else data[min(-count - 1, len(data)):]
+                )
+            else:
+                lines = data.splitlines(keepends=True)
+                result = b"".join(lines[-count:] if count > 0 else (
+                    [] if count == 0 else lines[min(-count - 1, len(lines)):]
+                ))
+
+            if multiple:
+                print("==> {} <==".format(filename))
+
+            output_bytes(result)
+
+            if multiple:
+                print()
+
+        except OSError as exc:
+            error("{}: {}".format(filename, exc))
+            exit_code = 1
+
+    return exit_code
+
+
+# --------------------------------------------------
+# yes
+# --------------------------------------------------
+
+def applet_yes(args):
+    text = " ".join(args) if args else "y"
+    output = (text + "\n").encode()
+
+    try:
+        while True:
+            output_bytes(output)
+    except (BrokenPipeError, OSError):
+        return 1
+
+
+# --------------------------------------------------
+# true and false
+# --------------------------------------------------
+
+def applet_true(args):
+    return 0
+
+
+def applet_false(args):
+    return 1
+
+
+# --------------------------------------------------
+# basename
+# --------------------------------------------------
+
+def applet_basename(args):
+    if not args:
+        return usage("basename: missing operand")
+
+    if args[0] in ("--help", "-h"):
+        print("Usage: basename NAME [SUFFIX]")
+        return 0
+
+    if args[0] == "--version":
+        print("{} {}".format(PROGRAM, VERSION))
+        return 0
+
+    name = args[0]
+
+    if name == "":
+        name = "."
+
+    result = os.path.basename(name.rstrip("/"))
+
+    if not result:
+        result = "/"
+
+    if len(args) > 1 and args[1] and result.endswith(args[1]):
+        result = result[:-len(args[1])]
+
+    print(result)
+    return 0
+
+
+# --------------------------------------------------
+# dirname
+# --------------------------------------------------
+
+def applet_dirname(args):
+    if not args:
+        return usage("dirname: missing operand")
+
+    if args[0] in ("--help", "-h"):
+        print("Usage: dirname NAME")
+        return 0
+
+    if args[0] == "--version":
+        print("{} {}".format(PROGRAM, VERSION))
+        return 0
+
+    for name in args:
+        result = os.path.dirname(name.rstrip("/"))
+
+        if not result:
+            result = "/" if name.startswith("/") else "."
+
+        print(result)
+
+    return 0
+
+
+# --------------------------------------------------
+# Applet registry
+# --------------------------------------------------
+
+APPLETS = {
+    "echo": applet_echo,
+    "ls": applet_ls,
+    "printf": applet_printf,
+    "cat": applet_cat,
+    "head": applet_head,
+    "tail": applet_tail,
+    "yes": applet_yes,
+    "true": applet_true,
+    "false": applet_false,
+    "basename": applet_basename,
+    "dirname": applet_dirname,
+}
+
+
+# --------------------------------------------------
+# Help system
+# --------------------------------------------------
+
+def applet_help():
+    print("""Py-Coreutils {}
+BusyBox-inspired multicall utilities
+
+Usage:
+  pycoreutils APPLET [ARGUMENTS]
+  APPLET [ARGUMENTS]
+
+Options:
+  --help       Display this help
+  --version    Display version
+  --list       List available applets
+
+Available applets:""".format(VERSION))
+
+    for name in sorted(APPLETS):
+        print("  " + name)
+
+    return 0
+
+
+# --------------------------------------------------
+# Main dispatcher
+# --------------------------------------------------
+
+def main():
+    invoked_as = os.path.basename(sys.argv[0])
+
+    if invoked_as in ("pycoreutils", "pycoreutils.py", "python", "python3"):
+        if len(sys.argv) < 2:
+            return applet_help()
+
+        command = sys.argv[1]
+        args = sys.argv[2:]
+    else:
+        command = invoked_as
+        args = sys.argv[1:]
+
+    if command in ("--help", "-h", "help"):
+        return applet_help()
+
+    if command in ("--version", "-V", "version"):
+        print("Py-Coreutils {}".format(VERSION))
+        return 0
+
+    if command in ("--list", "list"):
+        for name in sorted(APPLETS):
+            print(name)
+        return 0
+
+    applet = APPLETS.get(command)
+
+    if applet is None:
+        error("unknown applet: {}".format(command))
+        return 127
+
+    try:
+        return applet(args)
+    except BrokenPipeError:
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())
