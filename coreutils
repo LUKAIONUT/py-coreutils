@@ -15,7 +15,7 @@ import shutil
 import datetime
 from collections import deque
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 PROGRAM = "pycoreutils"
 
 
@@ -788,6 +788,341 @@ def applet_realpath(args):
     return status
 
 
+
+# System information applets
+def applet_arch(args):
+    import platform
+    if args:
+        if args[0] in ('--help', '-h'):
+            print('Usage: arch')
+            return 0
+        if args[0] == '--version':
+            print('Py-Coreutils {}'.format(VERSION))
+            return 0
+        return usage('arch: this applet accepts no operands')
+    print(platform.machine() or 'unknown')
+    return 0
+
+
+def applet_uname(args):
+    import platform
+    fields = {
+        's': platform.system() or 'unknown',
+        'n': platform.node() or 'unknown',
+        'r': platform.release() or 'unknown',
+        'v': platform.version() or 'unknown',
+        'm': platform.machine() or 'unknown',
+        'p': 'unknown',
+        'i': 'unknown',
+        'o': 'GNU/Linux' if os.path.exists('/proc/sys/kernel/ostype') else sys.platform,
+    }
+    options = 's'
+    long_options = {
+        '--kernel-name': 's', '--nodename': 'n', '--kernel-release': 'r',
+        '--kernel-version': 'v', '--machine': 'm', '--processor': 'p',
+        '--hardware-platform': 'i', '--operating-system': 'o',
+    }
+    for arg in args:
+        if arg in ('--help', '-h'):
+            print('Usage: uname [-asnrvmpio]')
+            return 0
+        if arg == '--version':
+            print('Py-Coreutils {}'.format(VERSION))
+            return 0
+        if arg in ('-a', '--all'):
+            options = 'snrvmpio'
+        elif arg in long_options:
+            options += long_options[arg]
+        elif arg.startswith('-') and arg != '-':
+            options += arg[1:]
+        else:
+            return usage('uname: extra operand or invalid option: {}'.format(arg))
+    selected = [key for key in 'snrvmpio' if key in options]
+    if not selected:
+        selected = ['s']
+    print(' '.join(fields[key] for key in selected))
+    return 0
+
+
+def applet_hostname(args):
+    import socket
+    short = False
+    for arg in args:
+        if arg in ('-s', '--short'):
+            short = True
+        elif arg in ('--help', '-h'):
+            print('Usage: hostname [-s]')
+            return 0
+        elif arg == '--version':
+            print('Py-Coreutils {}'.format(VERSION))
+            return 0
+        else:
+            return usage('hostname: unsupported option or operand: {}'.format(arg))
+    name = socket.gethostname()
+    print(name.split('.', 1)[0] if short else name)
+    return 0
+
+
+def applet_whoami(args):
+    if args:
+        if args[0] in ('--help', '-h'):
+            print('Usage: whoami')
+            return 0
+        if args[0] == '--version':
+            print('Py-Coreutils {}'.format(VERSION))
+            return 0
+        return usage('whoami: extra operand: {}'.format(args[0]))
+    try:
+        print(pwd.getpwuid(os.geteuid()).pw_name)
+    except (KeyError, AttributeError):
+        print(os.environ.get('USER', str(os.geteuid())))
+    return 0
+
+
+def applet_id(args):
+    user_only = group_only = groups_only = name = real = False
+    operand = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ('-u', '--user'): user_only = True
+        elif arg in ('-g', '--group'): group_only = True
+        elif arg in ('-G', '--groups'): groups_only = True
+        elif arg in ('-n', '--name'): name = True
+        elif arg in ('-r', '--real'): real = True
+        elif arg in ('--help', '-h'):
+            print('Usage: id [-u|-g|-G] [-n] [-r] [USER]')
+            return 0
+        elif arg == '--version':
+            print('Py-Coreutils {}'.format(VERSION))
+            return 0
+        elif arg == '--':
+            if i + 1 < len(args):
+                if operand is not None or i + 2 < len(args): return usage('id: too many operands')
+                operand = args[i + 1]
+            break
+        elif arg.startswith('-') and arg != '-':
+            return usage('id: invalid option: {}'.format(arg))
+        elif operand is None: operand = arg
+        else: return usage('id: too many operands')
+        i += 1
+    try:
+        if operand is None:
+            uid = os.getuid() if real else os.geteuid()
+            gid = os.getgid() if real else os.getegid()
+            user = pwd.getpwuid(uid)
+            group = grp.getgrgid(gid)
+            gids = sorted(set(os.getgroups() + [gid]))
+        else:
+            user = pwd.getpwnam(operand)
+            uid, gid = user.pw_uid, user.pw_gid
+            group = grp.getgrgid(gid)
+            gids = sorted(set([gid] + [g.gr_gid for g in grp.getgrall() if user.pw_name in g.gr_mem]))
+        if user_only:
+            result = user.pw_name if name else str(uid)
+        elif group_only:
+            result = group.gr_name if name else str(gid)
+        elif groups_only:
+            if name:
+                result = ' '.join(grp.getgrgid(g).gr_name for g in gids)
+            else:
+                result = ' '.join(str(g) for g in gids)
+        else:
+            group_parts = []
+            for g in gids:
+                try: group_parts.append('{}({})'.format(grp.getgrgid(g).gr_name, g))
+                except KeyError: group_parts.append(str(g))
+            result = 'uid={}({}) gid={}({}) groups={}'.format(
+                uid, user.pw_name, gid, group.gr_name, ','.join(group_parts))
+        print(result)
+        return 0
+    except (KeyError, OSError) as exc:
+        error('id: {}: {}'.format(operand or 'cannot resolve identity', exc))
+        return 1
+
+
+def applet_groups(args):
+    if len(args) > 1:
+        return usage('groups: too many operands')
+    if args and args[0] in ('--help', '-h'):
+        print('Usage: groups [USER]')
+        return 0
+    if args and args[0] == '--version':
+        print('Py-Coreutils {}'.format(VERSION))
+        return 0
+    try:
+        if args:
+            user = pwd.getpwnam(args[0])
+            username = user.pw_name
+            gids = sorted(set([user.pw_gid] + [g.gr_gid for g in grp.getgrall() if username in g.gr_mem]))
+        else:
+            username = pwd.getpwuid(os.geteuid()).pw_name
+            gids = sorted(set(os.getgroups() + [os.getegid()]))
+        names = []
+        for gid in gids:
+            try: names.append(grp.getgrgid(gid).gr_name)
+            except KeyError: names.append(str(gid))
+        print('{} : {}'.format(username, ' '.join(names)))
+        return 0
+    except (KeyError, OSError) as exc:
+        error('groups: {}'.format(exc))
+        return 1
+
+
+def applet_nproc(args):
+    ignore = 0
+    all_cpus = False
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == '--all': all_cpus = True
+        elif arg == '--ignore':
+            i += 1
+            if i >= len(args): return usage('nproc: missing number after --ignore')
+            try: ignore = int(args[i])
+            except ValueError: return usage('nproc: invalid ignore count')
+        elif arg.startswith('--ignore='):
+            try: ignore = int(arg.split('=', 1)[1])
+            except ValueError: return usage('nproc: invalid ignore count')
+        elif arg in ('--help', '-h'):
+            print('Usage: nproc [--all] [--ignore=N]')
+            return 0
+        elif arg == '--version':
+            print('Py-Coreutils {}'.format(VERSION))
+            return 0
+        else: return usage('nproc: unrecognized option: {}'.format(arg))
+        i += 1
+    count = os.cpu_count() or 1
+    if not all_cpus and hasattr(os, 'sched_getaffinity'):
+        try: count = len(os.sched_getaffinity(0))
+        except OSError: pass
+    print(max(1, count - max(0, ignore)))
+    return 0
+
+
+def applet_uptime(args):
+    if args:
+        if args[0] in ('--help', '-h'):
+            print('Usage: uptime')
+            return 0
+        if args[0] == '--version':
+            print('Py-Coreutils {}'.format(VERSION))
+            return 0
+        return usage('uptime: unsupported option: {}'.format(args[0]))
+    try:
+        with open('/proc/uptime', 'r', encoding='ascii') as stream:
+            seconds = int(float(stream.read().split()[0]))
+    except (OSError, ValueError, IndexError):
+        error('uptime: cannot read system uptime')
+        return 1
+    days, seconds = divmod(seconds, 86400)
+    hours, seconds = divmod(seconds, 3600)
+    minutes = seconds // 60
+    duration = ('{} day{}, {:02}:{:02}'.format(days, '' if days == 1 else 's', hours, minutes)
+                if days else '{:02}:{:02}'.format(hours, minutes))
+    now = datetime.datetime.now().strftime('%H:%M:%S')
+    try:
+        load = os.getloadavg()
+        load_text = ', load average: {:.2f}, {:.2f}, {:.2f}'.format(*load)
+    except (AttributeError, OSError):
+        load_text = ''
+    print(' {} up {},  0 users{}'.format(now, duration, load_text))
+    return 0
+
+
+def applet_tty(args):
+    silent = False
+    for arg in args:
+        if arg in ('-s', '--silent', '--quiet'): silent = True
+        elif arg in ('--help', '-h'):
+            print('Usage: tty [-s]')
+            return 0
+        elif arg == '--version':
+            print('Py-Coreutils {}'.format(VERSION))
+            return 0
+        else: return usage('tty: invalid option: {}'.format(arg))
+    if os.isatty(0):
+        if not silent:
+            try: print(os.ttyname(0))
+            except OSError:
+                print('not a tty')
+                return 1
+        return 0
+    if not silent: print('not a tty')
+    return 1
+
+
+def applet_date(args):
+    utc = False
+    iso = None
+    rfc = False
+    date_value = None
+    reference = None
+    format_string = None
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ('-u', '--utc', '--universal'): utc = True
+        elif arg in ('-I', '--iso-8601'): iso = 'date'
+        elif arg.startswith('--iso-8601='): iso = arg.split('=', 1)[1]
+        elif arg in ('-R', '--rfc-email'): rfc = True
+        elif arg in ('-d', '--date'):
+            i += 1
+            if i >= len(args): return usage('date: missing date string')
+            date_value = args[i]
+        elif arg in ('-r', '--reference'):
+            i += 1
+            if i >= len(args): return usage('date: missing reference file')
+            reference = args[i]
+        elif arg in ('--help', '-h'):
+            print('Usage: date [-u] [-d DATE] [-r FILE] [-I[=TIMESPEC]] [-R] [+FORMAT]')
+            return 0
+        elif arg == '--version':
+            print('Py-Coreutils {}'.format(VERSION))
+            return 0
+        elif arg.startswith('+'): format_string = arg[1:]
+        elif arg.startswith('-'): return usage('date: invalid option: {}'.format(arg))
+        else: return usage('date: setting the system clock is not supported')
+        i += 1
+    try:
+        tz = datetime.timezone.utc if utc else None
+        if reference is not None:
+            value = datetime.datetime.fromtimestamp(os.stat(reference).st_mtime, tz)
+        elif date_value is not None:
+            parsed = date_value.replace('Z', '+00:00')
+            try: value = datetime.datetime.fromisoformat(parsed)
+            except ValueError:
+                value = None
+                for fmt in ('%Y-%m-%d', '%Y-%m-%d %H:%M:%S'):
+                    try:
+                        value = datetime.datetime.strptime(date_value, fmt)
+                        break
+                    except ValueError: pass
+                if value is None: raise ValueError('unsupported date format')
+            if utc:
+                if value.tzinfo is None: value = value.replace(tzinfo=datetime.timezone.utc)
+                value = value.astimezone(datetime.timezone.utc)
+        else:
+            value = datetime.datetime.now(tz)
+        if iso:
+            if iso not in ('date', 'hours', 'minutes', 'seconds', 'ns'):
+                return usage('date: invalid ISO-8601 timespec: {}'.format(iso))
+            formats = {
+                'date': '%Y-%m-%d', 'hours': '%Y-%m-%dT%H%z',
+                'minutes': '%Y-%m-%dT%H:%M%z', 'seconds': '%Y-%m-%dT%H:%M:%S%z',
+                'ns': '%Y-%m-%dT%H:%M:%S.%f%z',
+            }
+            output = value.strftime(formats[iso])
+        elif rfc: output = value.strftime('%a, %d %b %Y %H:%M:%S %z')
+        elif format_string is not None: output = value.strftime(format_string)
+        else: output = value.strftime('%a %b %d %H:%M:%S %Z %Y')
+        print(output)
+        return 0
+    except (OSError, ValueError) as exc:
+        error('date: {}'.format(exc))
+        return 1
+
+
 APPLETS = {
     "basename": applet_basename,
     "cat": applet_cat,
@@ -810,6 +1145,16 @@ APPLETS = {
     "ln": applet_ln,
     "readlink": applet_readlink,
     "realpath": applet_realpath,
+    "arch": applet_arch,
+    "date": applet_date,
+    "hostname": applet_hostname,
+    "id": applet_id,
+    "groups": applet_groups,
+    "nproc": applet_nproc,
+    "tty": applet_tty,
+    "uname": applet_uname,
+    "uptime": applet_uptime,
+    "whoami": applet_whoami,
 }
 
 
