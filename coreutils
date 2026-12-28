@@ -702,20 +702,22 @@ Available applets:""".format(VERSION))
 
     return 0
 
-
 # --------------------------------------------------
-# Main dispatcher
+# Main Dispatcher
 # --------------------------------------------------
 
 def main():
     invoked_as = os.path.basename(sys.argv[0])
 
-    if invoked_as in ("pycoreutils", "pycoreutils.py", "python", "python3"):
+    # Running through the main executable
+    if invoked_as in ("coreutils", "pycoreutils", "coreutils.py", "pycoreutils.py"):
         if len(sys.argv) < 2:
             return applet_help()
 
         command = sys.argv[1]
         args = sys.argv[2:]
+
+    # Running through an applet symlink
     else:
         command = invoked_as
         args = sys.argv[1:]
@@ -744,7 +746,3 @@ def main():
         return 1
     except KeyboardInterrupt:
         return 130
-
-
-if __name__ == "__main__":
-    sys.exit(main())
