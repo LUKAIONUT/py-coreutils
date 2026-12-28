@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Py-Coreutils
-# Version: 0.2.0
+# Version: 0.4.0
 # Minimum Python: 3.8
 # Standard-library-only, BusyBox-inspired multicall utility.
 
@@ -15,7 +15,7 @@ import shutil
 import datetime
 from collections import deque
 
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 PROGRAM = "pycoreutils"
 
 
@@ -1123,7 +1123,490 @@ def applet_date(args):
         return 1
 
 
+
+# Text-processing utilities
+
+def _text_input(files):
+    if not files:
+        return sys.stdin.read()
+    chunks = []
+    for name in files:
+        try:
+            if name == "-":
+                chunks.append(sys.stdin.read())
+            else:
+                with open(name, "r", encoding="utf-8", errors="surrogateescape", newline="") as f:
+                    chunks.append(f.read())
+        except OSError as exc:
+            error("{}: {}".format(name, exc))
+    return "".join(chunks)
+
+
+def _parse_ranges(spec):
+    ranges = []
+    for item in spec.split(","):
+        if not item:
+            raise ValueError("invalid range")
+        if "-" in item:
+            left, right = item.split("-", 1)
+            start = int(left) if left else 1
+            end = int(right) if right else None
+            if start < 1 or (end is not None and end < start):
+                raise ValueError("invalid range")
+            ranges.append((start, end))
+        else:
+            n = int(item)
+            if n < 1:
+                raise ValueError("invalid range")
+            ranges.append((n, n))
+    return ranges
+
+
+def _in_ranges(n, ranges):
+    return any(n >= start and (end is None or n <= end) for start, end in ranges)
+
+
+def applet_cut(args):
+    mode, spec, delim, only_delimited = None, None, "\t", False
+    output_delim = None
+    files, i = [], 0
+    try:
+        while i < len(args):
+            a = args[i]
+            if a in ("-b", "-c", "-f"):
+                i += 1
+                mode, spec = a[1:], args[i]
+            elif a.startswith(("-b", "-c", "-f")) and len(a) > 2:
+                mode, spec = a[1], a[2:]
+            elif a in ("-d", "--delimiter"):
+                i += 1
+                delim = args[i]
+            elif a.startswith("--delimiter="):
+                delim = a.split("=", 1)[1]
+            elif a.startswith("-d") and len(a) > 2:
+                delim = a[2:]
+            elif a in ("-s", "--only-delimited"):
+                only_delimited = True
+            elif a == "--output-delimiter":
+                i += 1
+                output_delim = args[i]
+            elif a.startswith("--output-delimiter="):
+                output_delim = a.split("=", 1)[1]
+            elif a == "--complement":
+                return usage("cut: --complement is not supported yet")
+            elif a == "--":
+                files.extend(args[i + 1:])
+                break
+            elif a.startswith("-"):
+                return usage("cut: invalid option {}".format(a))
+            else:
+                files.append(a)
+            i += 1
+        if mode is None:
+            return usage("cut: one of -b, -c or -f must be specified")
+        ranges = _parse_ranges(spec)
+        text = _text_input(files)
+        for line in text.splitlines(True):
+            body = line[:-1] if line.endswith("\n") else line
+            ending = "\n" if line.endswith("\n") else ""
+            if mode == "f":
+                if delim not in body:
+                    if not only_delimited:
+                        sys.stdout.write(body + ending)
+                    continue
+                fields = body.split(delim)
+                selected = [v for n, v in enumerate(fields, 1) if _in_ranges(n, ranges)]
+                sys.stdout.write((output_delim if output_delim is not None else delim).join(selected) + ending)
+            else:
+                selected = "".join(ch for n, ch in enumerate(body, 1) if _in_ranges(n, ranges))
+                sys.stdout.write(selected + ending)
+        return 0
+    except (ValueError, IndexError) as exc:
+        return usage("cut: {}".format(exc))
+
+
+def applet_sort(args):
+    reverse = unique = numeric = ignore_case = dictionary = month = False
+    key_spec = None
+    files, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-r", "--reverse"): reverse = True
+        elif a in ("-u", "--unique"): unique = True
+        elif a in ("-n", "--numeric-sort"): numeric = True
+        elif a in ("-f", "--ignore-case"): ignore_case = True
+        elif a in ("-d", "--dictionary-order"): dictionary = True
+        elif a in ("-M", "--month-sort"): month = True
+        elif a in ("-k", "--key"):
+            i += 1
+            if i >= len(args): return usage("sort: missing key")
+            key_spec = args[i]
+        elif a.startswith("-k"): key_spec = a[2:]
+        elif a in ("-o", "--output"):
+            i += 1
+            if i >= len(args): return usage("sort: missing output file")
+            output = args[i]
+        elif a.startswith("-"):
+            return usage("sort: invalid option {}".format(a))
+        else: files.append(a)
+        i += 1
+    text = _text_input(files)
+    lines = text.splitlines()
+    def key(line):
+        value = line
+        if key_spec:
+            try:
+                start = int(key_spec.split(",", 1)[0].split(".", 1)[0])
+                endpart = key_spec.split(",", 1)[1] if "," in key_spec else None
+                fields = line.split()
+                value = " ".join(fields[max(0, start - 1):int(endpart.split(".", 1)[0]) if endpart else None])
+            except (ValueError, IndexError):
+                pass
+        if numeric:
+            m = re.match(r"^[\s]*[+-]?(?:\d+(?:\.\d*)?|\.\d+)", value)
+            try: return float(m.group(0)) if m else 0.0
+            except ValueError: return 0.0
+        if ignore_case: value = value.casefold()
+        if dictionary: value = "".join(c for c in value if c.isalnum() or c.isspace())
+        if month:
+            months = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"]
+            return months.index(value[:3].lower()) if value[:3].lower() in months else -1
+        return value
+    lines.sort(key=key, reverse=reverse)
+    if unique:
+        out, previous = [], object()
+        for line in lines:
+            if not out or line != previous:
+                out.append(line)
+            previous = line
+        lines = out
+    result = "".join(line + "\n" for line in lines)
+    try:
+        if 'output' in locals():
+            with open(output, "w", encoding="utf-8", errors="surrogateescape") as f: f.write(result)
+        else: sys.stdout.write(result)
+        return 0
+    except OSError as exc:
+        error("sort: {}".format(exc)); return 2
+
+
+def applet_uniq(args):
+    count = repeated = unique_only = ignore_case = False
+    skip_fields = skip_chars = 0
+    files, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-c", "--count"): count = True
+        elif a in ("-d", "--repeated"): repeated = True
+        elif a in ("-u", "--unique"): unique_only = True
+        elif a in ("-i", "--ignore-case"): ignore_case = True
+        elif a.startswith("-f") or a == "--skip-fields":
+            if a == "--skip-fields":
+                i += 1
+                if i >= len(args): return usage("uniq: missing number")
+                skip_fields = int(args[i])
+            else: skip_fields = int(a[2:] or "0")
+        elif a.startswith("-s") or a == "--skip-chars":
+            if a == "--skip-chars":
+                i += 1
+                if i >= len(args): return usage("uniq: missing number")
+                skip_chars = int(args[i])
+            else: skip_chars = int(a[2:] or "0")
+        elif a == "--":
+            files.extend(args[i + 1:]); break
+        elif a.startswith("-"): return usage("uniq: invalid option {}".format(a))
+        else: files.append(a)
+        i += 1
+    lines = _text_input(files).splitlines()
+    groups = []
+    for line in lines:
+        key = line
+        for _ in range(skip_fields):
+            key = re.sub(r"^\s*\S+", "", key, count=1)
+        key = key[skip_chars:]
+        if ignore_case: key = key.casefold()
+        if groups and groups[-1][2] == key:
+            groups[-1][1] += 1
+        else:
+            groups.append([line, 1, key])
+    for line, n, _ in groups:
+        if repeated and n < 2: continue
+        if unique_only and n != 1: continue
+        if count: print("{:7d} {}".format(n, line))
+        else: print(line)
+    return 0
+
+
+def applet_wc(args):
+    modes, files, i = set(), [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-l", "--lines"): modes.add("l")
+        elif a in ("-w", "--words"): modes.add("w")
+        elif a in ("-c", "--bytes"): modes.add("c")
+        elif a in ("-m", "--chars"): modes.add("m")
+        elif a in ("-L", "--max-line-length"): modes.add("L")
+        elif a.startswith("-"): return usage("wc: invalid option {}".format(a))
+        else: files.append(a)
+        i += 1
+    names = files or ["-"]
+    totals = dict.fromkeys(("l", "w", "c", "m", "L"), 0)
+    multiple = len(names) > 1
+    for name in names:
+        try:
+            data = sys.stdin.buffer.read() if name == "-" else open(name, "rb").read()
+            text = data.decode("utf-8", "surrogateescape")
+            values = {
+                "l": data.count(b"\n"),
+                "w": len(text.split()),
+                "c": len(data),
+                "m": len(text),
+                "L": max((len(line) for line in text.splitlines()), default=0),
+            }
+            selected = modes or {"l", "w", "c"}
+            print(" ".join(str(values[k]) for k in ("l", "w", "c", "m", "L") if k in selected), end="")
+            if multiple: print(" " + name)
+            else: print()
+            for k, v in values.items(): totals[k] += v
+        except OSError as exc:
+            error("wc: {}: {}".format(name, exc))
+    if multiple:
+        selected = modes or {"l", "w", "c"}
+        print(" ".join(str(totals[k]) for k in ("l", "w", "c", "m", "L") if k in selected), "total")
+    return 0
+
+
+def _expand_set(spec):
+    result = []
+    i = 0
+    while i < len(spec):
+        if i + 2 < len(spec) and spec[i + 1] == "-":
+            a, b = ord(spec[i]), ord(spec[i + 2])
+            result.extend(chr(n) for n in range(a, b + 1) if a <= b)
+            i += 3
+        else:
+            result.append(spec[i]); i += 1
+    return result
+
+
+def applet_tr(args):
+    delete = squeeze = complement = False
+    sets = []
+    for a in args:
+        if a == "-d": delete = True
+        elif a == "-s": squeeze = True
+        elif a == "-c" or a == "-C": complement = True
+        elif a.startswith("-") and a != "-": return usage("tr: invalid option {}".format(a))
+        else: sets.append(a)
+    if not sets or (not delete and len(sets) < 2):
+        return usage("tr: missing operand")
+    src = _expand_set(sets[0])
+    data = sys.stdin.read()
+    if delete:
+        chars = set(src)
+        if complement: data = "".join(c for c in data if c not in chars)
+        else: data = "".join(c for c in data if c not in chars)
+    elif len(sets) >= 2:
+        dst = _expand_set(sets[1])
+        if not dst: dst = [""]
+        if complement:
+            alphabet = [chr(n) for n in range(32, 127) if chr(n) not in set(src)]
+            src = alphabet
+        if dst:
+            if len(dst) < len(src): dst.extend([dst[-1]] * (len(src) - len(dst)))
+            data = data.translate(str.maketrans({a: b for a, b in zip(src, dst)}))
+    if squeeze:
+        squeeze_chars = set(_expand_set(sets[-1]))
+        data = re.sub(r"(.)\1+", lambda m: m.group(1) if m.group(1) in squeeze_chars else m.group(0), data, flags=re.S)
+    sys.stdout.write(data)
+    return 0
+
+
+def _tab_width(spec, column):
+    stops = sorted(int(x) for x in spec.split(",") if x)
+    if not stops: return 8 - (column % 8)
+    for stop in stops:
+        if stop > column: return stop - column
+    interval = stops[-1] - stops[-2] if len(stops) > 1 else stops[-1]
+    return interval - ((column - stops[-1]) % interval)
+
+
+def applet_expand(args):
+    tabs = "8"
+    initial_only = False
+    files, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-t", "--tabs"):
+            i += 1
+            if i >= len(args): return usage("expand: missing tab size")
+            tabs = args[i]
+        elif a.startswith("--tabs="): tabs = a.split("=", 1)[1]
+        elif a == "-i": initial_only = True
+        elif a.startswith("-"): return usage("expand: invalid option {}".format(a))
+        else: files.append(a)
+        i += 1
+    text = _text_input(files)
+    out, col, leading = [], 0, True
+    for ch in text:
+        if ch == "\n" or ch == "\r":
+            out.append(ch); col = 0; leading = True
+        elif ch == "\t" and not (initial_only and not leading):
+            width = _tab_width(tabs, col); out.append(" " * width); col += width
+        else:
+            out.append(ch); col += 1
+            if ch != " ": leading = False
+    sys.stdout.write("".join(out)); return 0
+
+
+def applet_unexpand(args):
+    tabs = "8"
+    all_blanks = False
+    files, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-t", "--tabs"):
+            i += 1
+            if i >= len(args): return usage("unexpand: missing tab size")
+            tabs = args[i]
+        elif a.startswith("--tabs="): tabs = a.split("=", 1)[1]
+        elif a in ("-a", "--all"): all_blanks = True
+        elif a.startswith("-"): return usage("unexpand: invalid option {}".format(a))
+        else: files.append(a)
+        i += 1
+    out = []
+    for line in _text_input(files).splitlines(True):
+        body = line.rstrip("\r\n")
+        ending = line[len(body):]
+        limit = len(body) if all_blanks else len(body) - len(body.lstrip(" "))
+        prefix, col = body[:limit], 0
+        converted, i = [], 0
+        while i < len(prefix):
+            next_tab = col + _tab_width(tabs, col)
+            run = 0
+            while i + run < len(prefix) and prefix[i + run] == " ":
+                run += 1
+            while run:
+                width = _tab_width(tabs, col)
+                if width <= run and width > 1:
+                    converted.append("\t"); col += width; i += width; run -= width
+                else:
+                    converted.append(" "); col += 1; i += 1; run -= 1
+        out.append("".join(converted) + body[limit:] + ending)
+    sys.stdout.write("".join(out)); return 0
+
+
+def applet_fold(args):
+    width, spaces = 80, False
+    files, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-w", "--width"):
+            i += 1
+            if i >= len(args): return usage("fold: missing width")
+            width = int(args[i])
+        elif a.startswith("-w"): width = int(a[2:])
+        elif a == "-s": spaces = True
+        elif a.startswith("-"): return usage("fold: invalid option {}".format(a))
+        else: files.append(a)
+        i += 1
+    if width < 1: return usage("fold: width must be positive")
+    text = _text_input(files)
+    for line in text.splitlines(True):
+        ending = "\n" if line.endswith("\n") else ""
+        body = line[:-1] if ending else line
+        while len(body) > width:
+            cut = width
+            if spaces:
+                pos = body.rfind(" ", 0, width + 1)
+                if pos > 0: cut = pos + 1
+            sys.stdout.write(body[:cut] + "\n"); body = body[cut:]
+        sys.stdout.write(body + ending)
+    return 0
+
+
+def applet_nl(args):
+    number = 1
+    fmt, width, sep = "rn", 6, "\t"
+    body_number = True
+    files = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-b", "--body-numbering"):
+            i += 1
+            if i >= len(args): return usage("nl: missing body numbering style")
+            body_number = args[i] != "a"
+        elif a in ("-v", "--starting-line-number"):
+            i += 1
+            if i >= len(args): return usage("nl: missing starting number")
+            number = int(args[i])
+        elif a in ("-w", "--number-width"):
+            i += 1
+            if i >= len(args): return usage("nl: missing width")
+            width = int(args[i])
+        elif a in ("-s", "--number-separator"):
+            i += 1
+            if i >= len(args): return usage("nl: missing separator")
+            sep = args[i]
+        elif a.startswith("-"): return usage("nl: invalid option {}".format(a))
+        else: files.append(a)
+        i += 1
+    for line in _text_input(files).splitlines(True):
+        if line.strip() or body_number:
+            print("{:>{}}{}{}".format(number, width, sep, line.rstrip("\n")))
+            number += 1
+        else: print(" " * width + sep + line.rstrip("\n"))
+    return 0
+
+
+def applet_paste(args):
+    serial = False
+    delim = "\t"
+    files, i = [], 0
+    while i < len(args):
+        a = args[i]
+        if a == "-s": serial = True
+        elif a in ("-d", "--delimiters"):
+            i += 1
+            if i >= len(args): return usage("paste: missing delimiter")
+            delim = args[i]
+        elif a.startswith("-d"): delim = a[2:]
+        elif a.startswith("-"): return usage("paste: invalid option {}".format(a))
+        else: files.append(a)
+        i += 1
+    names = files or ["-"]
+    streams = []
+    for name in names:
+        try:
+            if name == "-": streams.append(sys.stdin.read().splitlines())
+            else:
+                with open(name, "r", encoding="utf-8", errors="surrogateescape") as f:
+                    streams.append(f.read().splitlines())
+        except OSError as exc:
+            error("paste: {}: {}".format(name, exc)); return 1
+    if serial:
+        for lines in streams:
+            sys.stdout.write((delim * max(0, len(lines) - 1)).join(lines) + "\n")
+    else:
+        height = max((len(x) for x in streams), default=0)
+        for row in range(height):
+            vals = [x[row] if row < len(x) else "" for x in streams]
+            sys.stdout.write(delim.join(vals) + "\n")
+    return 0
+
+
 APPLETS = {
+    'paste': applet_paste,
+    'nl': applet_nl,
+    'fold': applet_fold,
+    'unexpand': applet_unexpand,
+    'expand': applet_expand,
+    'tr': applet_tr,
+    'wc': applet_wc,
+    'uniq': applet_uniq,
+    'sort': applet_sort,
+    'cut': applet_cut,
     "basename": applet_basename,
     "cat": applet_cat,
     "dirname": applet_dirname,
