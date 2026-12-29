@@ -7,12 +7,13 @@
 import os
 import sys
 import stat
-import time  
+import time
 import re
 import pwd
 import grp
 import shutil
 import datetime
+import unicodedata
 import base64
 import hashlib
 from collections import deque
@@ -1549,13 +1550,25 @@ def applet_uniq(args):
 
     return 0
 
+
 def applet_wc(args):
-    modes, files, i = set(), [], 0
+    modes = set()
+    files = []
+    i = 0
 
     while i < len(args):
         a = args[i]
 
-        if a in ("-l", "--lines"):
+        if a == "--":
+            files.extend(args[i + 1:])
+            break
+        elif a == "--help":
+            print("Usage: wc [OPTION]... [FILE]...")
+            return 0
+        elif a == "--version":
+            print("Py-Coreutils")
+            return 0
+        elif a in ("-l", "--lines"):
             modes.add("l")
         elif a in ("-w", "--words"):
             modes.add("w")
@@ -1565,16 +1578,20 @@ def applet_wc(args):
             modes.add("m")
         elif a in ("-L", "--max-line-length"):
             modes.add("L")
-        elif a.startswith("-"):
-            return usage("wc: invalid option {}".format(a))
+        elif a.startswith("-") and len(a) > 1:
+            for option in a[1:]:
+                if option not in "lwcmL":
+                    return usage("wc: invalid option {}".format(a))
+                modes.add(option)
         else:
             files.append(a)
 
         i += 1
 
+    selected = modes or set("lwc")
     names = files or ["-"]
+    results = []
     totals = dict.fromkeys(("l", "w", "c", "m", "L"), 0)
-    multiple = len(names) > 1
     status = 0
 
     for name in names:
@@ -1585,55 +1602,69 @@ def applet_wc(args):
                 with open(name, "rb") as stream:
                     data = stream.read()
 
-            text = data.decode("utf-8", "surrogateescape")
+            decoded = data.decode("utf-8", "surrogateescape")
 
             values = {
                 "l": data.count(b"\n"),
-                "w": len(text.split()),
+                "w": len(decoded.split()),
                 "c": len(data),
-                "m": len(text),
-                "L": max(
-                    (len(line) for line in text.splitlines()),
-                    default=0
-                ),
+                "m": len(decoded),
+                "L": 0,
             }
 
-            selected = modes or {"l", "w", "c"}
+            for line in decoded.splitlines():
+                column = 0
 
-            print(
-                " ".join(
-                    str(values[k])
-                    for k in ("l", "w", "c", "m", "L")
-                    if k in selected
-                ),
-                end=""
-            )
+                for char in line:
+                    if char == "\t":
+                        column += 8 - (column % 8)
+                    elif unicodedata.combining(char):
+                        pass
+                    elif unicodedata.east_asian_width(char) in ("W", "F"):
+                        column += 2
+                    else:
+                        column += 1
 
-            if multiple:
-                print(" " + name)
-            else:
-                print()
+                values["L"] = max(values["L"], column)
 
-            for k, v in values.items():
-                totals[k] += v
+            results.append((name, values))
+
+            for key in totals:
+                totals[key] += values[key]
 
         except OSError as exc:
             error("wc: {}: {}".format(name, exc))
             status = 1
 
-    if multiple:
-        selected = modes or {"l", "w", "c"}
-        print(
-            " ".join(
-                str(totals[k])
-                for k in ("l", "w", "c", "m", "L")
-                if k in selected
-            ),
-            "total"
+    keys = [k for k in ("l", "w", "c", "m", "L") if k in selected]
+
+    all_values = [values for _, values in results]
+
+    if len(results) > 1:
+        all_values.append(totals)
+
+    width = max(
+        (len(str(values[k])) for values in all_values for k in keys),
+        default=1
+    )
+
+    for name, values in results:
+        counts = " ".join(
+            "{:>{}}".format(values[k], width) for k in keys
         )
 
-    return status
+        if files:
+            print("{} {}".format(counts, name))
+        else:
+            print(counts)
 
+    if len(results) > 1:
+        counts = " ".join(
+            "{:>{}}".format(totals[k], width) for k in keys
+        )
+        print("{} total".format(counts))
+
+    return status
 
 def _expand_set(spec):
     result = []
@@ -1865,30 +1896,48 @@ def applet_fold(args):
     return 0
 
 
+
 def applet_nl(args):
     number = 1
-    fmt, width, sep = "rn", 6, "\t"
-    body_number = True
+    width = 6
+    sep = "\t"
+    style = "t"
     files = []
     i = 0
 
     while i < len(args):
         a = args[i]
-        if a in ("-b", "--body-numbering"):
+
+        if a == "--":
+            files.extend(args[i + 1:])
+            break
+        elif a == "--help":
+            print("Usage: nl [OPTION]... [FILE]...")
+            return 0
+        elif a == "--version":
+            print("Py-Coreutils")
+            return 0
+        elif a in ("-b", "--body-numbering"):
             i += 1
             if i >= len(args):
                 return usage("nl: missing body numbering style")
-            body_number = args[i] != "a"
+            style = args[i]
         elif a in ("-v", "--starting-line-number"):
             i += 1
             if i >= len(args):
                 return usage("nl: missing starting number")
-            number = int(args[i])
+            try:
+                number = int(args[i])
+            except ValueError:
+                return usage("nl: invalid starting number")
         elif a in ("-w", "--number-width"):
             i += 1
             if i >= len(args):
                 return usage("nl: missing width")
-            width = int(args[i])
+            try:
+                width = int(args[i])
+            except ValueError:
+                return usage("nl: invalid width")
         elif a in ("-s", "--number-separator"):
             i += 1
             if i >= len(args):
@@ -1898,66 +1947,128 @@ def applet_nl(args):
             return usage("nl: invalid option {}".format(a))
         else:
             files.append(a)
+
         i += 1
 
-    for line in _text_input(files).splitlines(True):
-        if line.strip() or body_number:
-            print("{:>{}}{}{}".format(number, width, sep, line.rstrip("\n")))
+    if style not in ("a", "t", "n"):
+        return usage("nl: unsupported numbering style")
+
+    if width < 1:
+        return usage("nl: number width must be positive")
+
+    content = _text_input(files)
+
+    for line in content.splitlines():
+        should_number = (
+            style == "a"
+            or (style == "t" and bool(line.strip()))
+        )
+
+        if should_number:
+            print("{:>{}}{}{}".format(number, width, sep, line))
             number += 1
         else:
-            print(" " * width + sep + line.rstrip("\n"))
+            print(" " * width + sep + line)
 
     return 0
 
 
 def applet_paste(args):
+    delimiter = "\t"
     serial = False
-    delim = "\t"
-    files, i = [], 0
+    files = []
+    i = 0
 
     while i < len(args):
         a = args[i]
-        if a == "-s":
+
+        if a == "--":
+            files.extend(args[i + 1:])
+            break
+        elif a in ("-s", "--serial"):
             serial = True
         elif a in ("-d", "--delimiters"):
             i += 1
             if i >= len(args):
                 return usage("paste: missing delimiter")
-            delim = args[i]
-        elif a.startswith("-d"):
-            delim = a[2:]
-        elif a.startswith("-"):
+            delimiter = parse_escape(args[i])[0]
+        elif a.startswith("--delimiters="):
+            delimiter = parse_escape(a.split("=", 1)[1])[0]
+        elif a == "--help":
+            print("Usage: paste [OPTION]... [FILE]...")
+            return 0
+        elif a == "--version":
+            print("Py-Coreutils")
+            return 0
+        elif a.startswith("-") and a != "-":
             return usage("paste: invalid option {}".format(a))
         else:
             files.append(a)
+
         i += 1
 
     names = files or ["-"]
-    streams = []
+    contents = []
 
     for name in names:
         try:
             if name == "-":
-                streams.append(sys.stdin.read().splitlines())
+                contents.append(sys.stdin.read())
             else:
-                with open(name, "r", encoding="utf-8",
-                          errors="surrogateescape") as f:
-                    streams.append(f.read().splitlines())
+                with open(
+                    name,
+                    "r",
+                    encoding="utf-8",
+                    errors="surrogateescape",
+                    newline=""
+                ) as stream:
+                    contents.append(stream.read())
+
         except OSError as exc:
             error("paste: {}: {}".format(name, exc))
             return 1
 
+    def get_lines(content):
+        if not content:
+            return []
+
+        lines = content.split("\n")
+
+        if lines[-1] == "":
+            lines.pop()
+
+        return lines
+
+    def join_fields(fields):
+        if len(fields) < 2:
+            return fields[0] if fields else ""
+
+        output = [fields[0]]
+
+        for index, field in enumerate(fields[1:]):
+            if delimiter:
+                output.append(delimiter[index % len(delimiter)])
+            output.append(field)
+
+        return "".join(output)
+
     if serial:
-        for lines in streams:
-            sys.stdout.write((delim * max(0, len(lines) - 1)).join(lines) + "\n")
-    else:
-        height = max((len(x) for x in streams), default=0)
-        for row in range(height):
-            vals = [x[row] if row < len(x) else "" for x in streams]
-            sys.stdout.write(delim.join(vals) + "\n")
+        for content in contents:
+            print(join_fields(get_lines(content)))
+        return 0
+
+    rows = [get_lines(content) for content in contents]
+    max_rows = max((len(lines) for lines in rows), default=0)
+
+    for row_index in range(max_rows):
+        fields = [
+            lines[row_index] if row_index < len(lines) else ""
+            for lines in rows
+        ]
+
+        print(join_fields(fields))
 
     return 0
-
 
 def _sum_read(name):
     if name == "-":
