@@ -13,9 +13,11 @@ import pwd
 import grp
 import shutil
 import datetime
+import base64
+import hashlib
 from collections import deque
 
-VERSION = "0.4.0"
+VERSION = "0.5.0"
 PROGRAM = "pycoreutils"
 
 
@@ -1596,7 +1598,389 @@ def applet_paste(args):
     return 0
 
 
+def _sum_read(name):
+    if name == "-":
+        return sys.stdin.buffer.read()
+    with open(name, "rb") as stream:
+        return stream.read()
+
+
+def _sum_files(args, algorithm):
+    check = quiet = status_only = False
+    files = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-c", "--check"):
+            check = True
+        elif arg in ("--quiet", "-q"):
+            quiet = True
+        elif arg == "--status":
+            status_only = True
+        elif arg in ("--help", "-h"):
+            print("Usage: {} [OPTION]... [FILE]...".format(algorithm + "sum"))
+            return 0
+        elif arg == "--version":
+            print("Py-Coreutils {}".format(VERSION))
+            return 0
+        elif arg == "--":
+            files.extend(args[i + 1:])
+            break
+        elif arg.startswith("-") and arg != "-":
+            print("{}: invalid option {}".format(algorithm + "sum", arg), file=sys.stderr)
+            return 2
+        else:
+            files.append(arg)
+        i += 1
+
+    if check:
+        if not files:
+            files = ["-"]
+        result = 0
+        for manifest in files:
+            try:
+                lines = _sum_read(manifest).decode("utf-8", "surrogateescape").splitlines()
+            except OSError as exc:
+                print("{}: {}".format(algorithm + "sum", exc), file=sys.stderr)
+                result = 1
+                continue
+            for line in lines:
+                match = re.match(r"^([0-9a-fA-F]+) [ *](.*)$", line)
+                if not match:
+                    print("{}: {}: improperly formatted checksum line".format(algorithm + "sum", manifest), file=sys.stderr)
+                    result = 1
+                    continue
+                expected, filename = match.groups()
+                try:
+                    actual = hashlib.new(algorithm, _sum_read(filename)).hexdigest()
+                    ok = actual.lower() == expected.lower()
+                    if not status_only and (ok or not quiet):
+                        print("{}: {}".format(filename, "OK" if ok else "FAILED"))
+                    if not ok:
+                        result = 1
+                except OSError as exc:
+                    if not status_only:
+                        print("{}: FAILED open or read".format(filename))
+                    print("{}: {}".format(algorithm + "sum", exc), file=sys.stderr)
+                    result = 1
+        return result
+
+    if not files:
+        files = ["-"]
+    result = 0
+    for filename in files:
+        try:
+            digest = hashlib.new(algorithm, _sum_read(filename)).hexdigest()
+            print("{}  {}".format(digest, "-" if filename == "-" else filename))
+        except (OSError, ValueError) as exc:
+            print("{}: {}: {}".format(algorithm + "sum", filename, exc), file=sys.stderr)
+            result = 1
+    return result
+
+
+def applet_md5sum(args):
+    return _sum_files(args, "md5")
+
+
+def applet_sha1sum(args):
+    return _sum_files(args, "sha1")
+
+
+def applet_sha224sum(args):
+    return _sum_files(args, "sha224")
+
+
+def applet_sha256sum(args):
+    return _sum_files(args, "sha256")
+
+
+def applet_sha384sum(args):
+    return _sum_files(args, "sha384")
+
+
+def _base_codec(args, kind):
+    name = kind
+    decode = ignore_garbage = False
+    wrap = 76
+    files = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("-d", "--decode"):
+            decode = True
+        elif arg in ("-i", "--ignore-garbage"):
+            ignore_garbage = True
+        elif arg in ("-w", "--wrap"):
+            i += 1
+            if i >= len(args):
+                print("{}: --wrap requires an argument".format(name), file=sys.stderr)
+                return 2
+            try:
+                wrap = int(args[i])
+                if wrap < 0: raise ValueError
+            except ValueError:
+                print("{}: invalid wrap size".format(name), file=sys.stderr)
+                return 2
+        elif arg.startswith("--wrap="):
+            try:
+                wrap = int(arg.split("=", 1)[1])
+                if wrap < 0: raise ValueError
+            except ValueError:
+                print("{}: invalid wrap size".format(name), file=sys.stderr)
+                return 2
+        elif arg in ("--help", "-h"):
+            print("Usage: {} [-d] [-i] [-w COLS] [FILE]".format(name))
+            return 0
+        elif arg == "--version":
+            print("Py-Coreutils {}".format(VERSION))
+            return 0
+        elif arg == "-" or not arg.startswith("-"):
+            files.append(arg)
+        else:
+            print("{}: invalid option {}".format(name, arg), file=sys.stderr)
+            return 2
+        i += 1
+
+    try:
+        data = b"".join(_sum_read(f) for f in files) if files else sys.stdin.buffer.read()
+        if kind == "base64":
+            if decode:
+                if ignore_garbage:
+                    data = re.sub(rb"[^A-Za-z0-9+/=_-]", b"", data)
+                else:
+                    data = re.sub(rb"[\t\r\n\v\f ]", b"", data)
+                output = base64.b64decode(data, validate=True)
+            else:
+                output = base64.b64encode(data)
+        else:
+            if decode:
+                if ignore_garbage:
+                    data = re.sub(rb"[^A-Za-z2-7=]", b"", data, flags=re.I)
+                else:
+                    data = re.sub(rb"[\t\r\n\v\f ]", b"", data)
+                output = base64.b32decode(data, casefold=True)
+            else:
+                output = base64.b32encode(data)
+        if decode:
+            sys.stdout.buffer.write(output)
+        elif wrap == 0:
+            sys.stdout.buffer.write(output + b"\n")
+        else:
+            sys.stdout.buffer.write(b"\n".join(output[j:j + wrap] for j in range(0, len(output), wrap)) + b"\n")
+        return 0
+    except (OSError, ValueError) as exc:
+        print("{}: {}".format(name, exc), file=sys.stderr)
+        return 1
+
+
+def applet_base64(args):
+    return _base_codec(args, "base64")
+
+
+def applet_base32(args):
+    return _base_codec(args, "base32")
+
+
+def _base32hex_encode(data):
+    return base64.b32encode(data).translate(bytes.maketrans(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", b"0123456789ABCDEFGHIJKLMNOPQRSTUV"))
+
+
+def _base32hex_decode(data):
+    normalized = data.upper().translate(bytes.maketrans(b"0123456789ABCDEFGHIJKLMNOPQRSTUV", b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"))
+    return base64.b32decode(normalized)
+
+
+def applet_basenc(args):
+    mapping = {
+        "base16": (base64.b16encode, base64.b16decode),
+        "base32": (base64.b32encode, base64.b32decode),
+        "base32hex": (_base32hex_encode, _base32hex_decode),
+        "base64": (base64.b64encode, base64.b64decode),
+        "base64url": (base64.urlsafe_b64encode, base64.urlsafe_b64decode),
+    }
+    selected = None
+    decode = ignore_garbage = False
+    files = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg.startswith("--base"):
+            selected = arg[2:]
+        elif arg in ("-d", "--decode"):
+            decode = True
+        elif arg in ("-i", "--ignore-garbage"):
+            ignore_garbage = True
+        elif arg in ("--help", "-h"):
+            print("Usage: basenc --base16|--base32|--base32hex|--base64|--base64url [-d] [FILE]")
+            return 0
+        elif arg == "--version":
+            print("Py-Coreutils {}".format(VERSION))
+            return 0
+        elif arg == "-" or not arg.startswith("-"):
+            files.append(arg)
+        else:
+            print("basenc: invalid option {}".format(arg), file=sys.stderr)
+            return 2
+        i += 1
+    if selected not in mapping:
+        print("basenc: select a supported encoding with --base16, --base32, --base32hex, --base64 or --base64url", file=sys.stderr)
+        return 2
+    try:
+        data = b"".join(_sum_read(f) for f in files) if files else sys.stdin.buffer.read()
+        encoder, decoder = mapping[selected]
+        if decode:
+            if ignore_garbage:
+                allowed = rb"[^A-Fa-f0-9=]" if selected == "base16" else rb"[^A-Za-z0-9+/=_-]"
+                data = re.sub(allowed, b"", data)
+            else:
+                data = re.sub(rb"[\t\r\n\v\f ]", b"", data)
+            output = decoder(data)
+        else:
+            output = encoder(data) + b"\n"
+        sys.stdout.buffer.write(output)
+        return 0
+    except (OSError, ValueError) as exc:
+        print("basenc: {}".format(exc), file=sys.stderr)
+        return 1
+
+
+def applet_cksum(args):
+    files = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg in ("--help", "-h"):
+            print("Usage: cksum [FILE]...")
+            return 0
+        if arg == "--version":
+            print("Py-Coreutils {}".format(VERSION))
+            return 0
+        if arg == "--":
+            files.extend(args[i + 1:])
+            break
+        if arg.startswith("-") and arg != "-":
+            print("cksum: invalid option {}".format(arg), file=sys.stderr)
+            return 2
+        files.append(arg)
+        i += 1
+    if not files:
+        files = ["-"]
+    status = 0
+    for name in files:
+        try:
+            data = _sum_read(name)
+            crc = 0
+            for byte in data:
+                crc ^= byte << 24
+                for _ in range(8):
+                    crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if crc & 0x80000000 else (crc << 1) & 0xFFFFFFFF
+            length = len(data)
+            n = length
+            while n:
+                crc ^= (n & 0xFF) << 24
+                for _ in range(8):
+                    crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if crc & 0x80000000 else (crc << 1) & 0xFFFFFFFF
+                n >>= 8
+            crc = (~crc) & 0xFFFFFFFF
+            print("{} {} {}".format(crc, length, "-" if name == "-" else name))
+        except OSError as exc:
+            print("cksum: {}: {}".format(name, exc), file=sys.stderr)
+            status = 1
+    return status
+
+
+def applet_numfmt(args):
+    to_unit = from_unit = None
+    grouping = padding = 0
+    suffix = ""
+    numbers = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--to=si", "--to=iec", "--to=iec-i", "--to=none"):
+            to_unit = a.split("=", 1)[1]
+        elif a.startswith("--to="): to_unit = a.split("=", 1)[1]
+        elif a.startswith("--from="): from_unit = a.split("=", 1)[1]
+        elif a in ("--grouping",): grouping = 1
+        elif a.startswith("--padding="):
+            try: padding = int(a.split("=", 1)[1])
+            except ValueError: return 2
+        elif a.startswith("--suffix="): suffix = a.split("=", 1)[1]
+        elif a in ("--help", "-h"):
+            print("Usage: numfmt [--to=UNIT] [--from=UNIT] [NUMBER]..."); return 0
+        elif a == "--version":
+            print("Py-Coreutils 0.5.0"); return 0
+        elif a.startswith("-"):
+            print("numfmt: invalid option {}".format(a), file=sys.stderr); return 2
+        else: numbers.append(a)
+        i += 1
+
+    factors = {"": 1, "none": 1, "si": 1000, "iec": 1024, "iec-i": 1024}
+    def parse(value):
+        m = re.fullmatch(r"\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*([A-Za-z]*)\s*", value)
+        if not m: raise ValueError("invalid number: {}".format(value))
+        number, unit = m.groups()
+        multiplier = 1
+        if unit:
+            u = unit.upper()
+            if u in ("K", "KB"): multiplier = 1000
+            elif u in ("M", "MB"): multiplier = 1000 ** 2
+            elif u in ("G", "GB"): multiplier = 1000 ** 3
+            elif u in ("T", "TB"): multiplier = 1000 ** 4
+            elif u in ("KI", "KIB"): multiplier = 1024
+            elif u in ("MI", "MIB"): multiplier = 1024 ** 2
+            elif u in ("GI", "GIB"): multiplier = 1024 ** 3
+            elif u in ("TI", "TIB"): multiplier = 1024 ** 4
+            else: raise ValueError("unknown unit: {}".format(unit))
+        return float(number) * multiplier
+    def format_number(value):
+        if to_unit in (None, "none"): result = "{:g}".format(value)
+        else:
+            base = 1000 if to_unit == "si" else 1024
+            units = ("", "k", "M", "G", "T", "P", "E")
+            n, idx = float(value), 0
+            while abs(n) >= base and idx < len(units) - 1:
+                n /= base; idx += 1
+            result = "{:.1f}{}".format(n, units[idx])
+            if to_unit == "iec-i" and idx: result += "i"
+            if to_unit == "si" and idx: result += "B"
+        if grouping and result.replace(".", "", 1).replace("-", "", 1).isdigit():
+            head, dot, tail = result.partition(".")
+            sign = "-" if head.startswith("-") else ""
+            digits = head.lstrip("-")
+            chunks = []
+            while digits:
+                chunks.insert(0, digits[-3:]); digits = digits[:-3]
+            result = sign + ",".join(chunks) + (dot + tail if dot else "")
+        if padding:
+            result = result.rjust(abs(padding))
+        return result + suffix
+
+    try:
+        if not numbers: numbers = sys.stdin.read().split()
+        for value in numbers:
+            parsed = parse(value)
+            if from_unit:
+                parsed /= factors.get(from_unit, 1)
+            print(format_number(parsed))
+        return 0
+    except ValueError as exc:
+        print("numfmt: {}".format(exc), file=sys.stderr); return 2
+
+
+
+
 APPLETS = {
+    "base32": applet_base32,
+    "base64": applet_base64,
+    "basenc": applet_basenc,
+    "numfmt": applet_numfmt,
+    "cksum": applet_cksum,
+    "md5sum": applet_md5sum,
+    "sha1sum": applet_sha1sum,
+    "sha224sum": applet_sha224sum,
+    "sha256sum": applet_sha256sum,
+    "sha384sum": applet_sha384sum,
     'paste': applet_paste,
     'nl': applet_nl,
     'fold': applet_fold,
