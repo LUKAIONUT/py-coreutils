@@ -738,6 +738,54 @@ def applet_ln(args):
         error("ln: {}".format(exc)); return 1
 
 
+# link
+def applet_link(args):
+    if "--help" in args or "-h" in args:
+        print("Usage: link FILE1 FILE2")
+        print("Create a hard link named FILE2 to FILE1.")
+        return 0
+
+    if "--version" in args:
+        print("{} {}".format(PROGRAM, VERSION))
+        return 0
+
+    if len(args) != 2:
+        return usage("link: expected exactly 2 operands")
+
+    source, target = args
+
+    try:
+        os.link(source, target)
+        return 0
+    except OSError as exc:
+        error("link: {}: {}".format(target, exc))
+        return 1
+
+
+# unlink
+def applet_unlink(args):
+    if "--help" in args or "-h" in args:
+        print("Usage: unlink FILE")
+        print("Remove the specified file.")
+        return 0
+
+    if "--version" in args:
+        print("{} {}".format(PROGRAM, VERSION))
+        return 0
+
+    if len(args) != 1:
+        return usage("unlink: expected exactly 1 operand")
+
+    path = args[0]
+
+    try:
+        os.unlink(path)
+        return 0
+    except OSError as exc:
+        error("unlink: {}: {}".format(path, exc))
+        return 1
+
+
 # readlink
 def applet_readlink(args):
     canonical = require_exists = False
@@ -2633,6 +2681,8 @@ APPLETS = {
     "cp": applet_cp,
     "mv": applet_mv,
     "ln": applet_ln,
+    "link": applet_link,
+    "unlink": applet_unlink,
     "readlink": applet_readlink,
     "realpath": applet_realpath,
     "arch": applet_arch,
