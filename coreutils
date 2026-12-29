@@ -1540,7 +1540,8 @@ def applet_uniq(args):
             print(line)
 
     return 0
-    def applet_wc(args):
+
+def applet_wc(args):
     modes, files, i = set(), [], 0
 
     while i < len(args):
@@ -1624,6 +1625,7 @@ def applet_uniq(args):
         )
 
     return status
+
 
 def _expand_set(spec):
     result = []
@@ -2551,4 +2553,3 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
-    
