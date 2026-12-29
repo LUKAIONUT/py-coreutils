@@ -522,9 +522,7 @@ def applet_rmdir(args):
             if not (ignore_nonempty and isinstance(exc, OSError) and exc.errno in (39, 66)):
                 error("rmdir: {}: {}".format(path, exc)); status = 1
     return status
-
-
-# rm
+    # rm
 def applet_rm(args):
     recursive = force = directory = verbose = False
     paths = []
@@ -788,10 +786,8 @@ def applet_realpath(args):
             status = 1
         else: print(result)
     return status
+    # System information applets
 
-
-
-# System information applets
 def applet_arch(args):
     import platform
     if args:
@@ -808,6 +804,7 @@ def applet_arch(args):
 
 def applet_uname(args):
     import platform
+
     fields = {
         's': platform.system() or 'unknown',
         'n': platform.node() or 'unknown',
@@ -818,12 +815,21 @@ def applet_uname(args):
         'i': 'unknown',
         'o': 'GNU/Linux' if os.path.exists('/proc/sys/kernel/ostype') else sys.platform,
     }
-    options = 's'
+
     long_options = {
-        '--kernel-name': 's', '--nodename': 'n', '--kernel-release': 'r',
-        '--kernel-version': 'v', '--machine': 'm', '--processor': 'p',
-        '--hardware-platform': 'i', '--operating-system': 'o',
+        '--kernel-name': 's',
+        '--nodename': 'n',
+        '--kernel-release': 'r',
+        '--kernel-version': 'v',
+        '--machine': 'm',
+        '--processor': 'p',
+        '--hardware-platform': 'i',
+        '--operating-system': 'o',
     }
+
+    selected = set()
+    explicit = False
+
     for arg in args:
         if arg in ('--help', '-h'):
             print('Usage: uname [-asnrvmpio]')
@@ -832,17 +838,25 @@ def applet_uname(args):
             print('Py-Coreutils {}'.format(VERSION))
             return 0
         if arg in ('-a', '--all'):
-            options = 'snrvmpio'
+            selected.update('snrvmpio')
+            explicit = True
         elif arg in long_options:
-            options += long_options[arg]
+            selected.add(long_options[arg])
+            explicit = True
         elif arg.startswith('-') and arg != '-':
-            options += arg[1:]
+            for option in arg[1:]:
+                if option not in 'snrvmpio':
+                    return usage('uname: invalid option -- {}'.format(option))
+                selected.add(option)
+            explicit = True
         else:
-            return usage('uname: extra operand or invalid option: {}'.format(arg))
-    selected = [key for key in 'snrvmpio' if key in options]
-    if not selected:
-        selected = ['s']
-    print(' '.join(fields[key] for key in selected))
+            return usage('uname: extra operand: {}'.format(arg))
+
+    if not explicit:
+        selected.add('s')
+
+    output = [fields[key] for key in 'snrvmpio' if key in selected]
+    print(' '.join(output))
     return 0
 
 
@@ -885,13 +899,20 @@ def applet_id(args):
     user_only = group_only = groups_only = name = real = False
     operand = None
     i = 0
+
     while i < len(args):
         arg = args[i]
-        if arg in ('-u', '--user'): user_only = True
-        elif arg in ('-g', '--group'): group_only = True
-        elif arg in ('-G', '--groups'): groups_only = True
-        elif arg in ('-n', '--name'): name = True
-        elif arg in ('-r', '--real'): real = True
+
+        if arg in ('-u', '--user'):
+            user_only = True
+        elif arg in ('-g', '--group'):
+            group_only = True
+        elif arg in ('-G', '--groups'):
+            groups_only = True
+        elif arg in ('-n', '--name'):
+            name = True
+        elif arg in ('-r', '--real'):
+            real = True
         elif arg in ('--help', '-h'):
             print('Usage: id [-u|-g|-G] [-n] [-r] [USER]')
             return 0
@@ -899,45 +920,75 @@ def applet_id(args):
             print('Py-Coreutils {}'.format(VERSION))
             return 0
         elif arg == '--':
-            if i + 1 < len(args):
-                if operand is not None or i + 2 < len(args): return usage('id: too many operands')
-                operand = args[i + 1]
+            remaining = args[i + 1:]
+            if len(remaining) > 1 or (remaining and operand is not None):
+                return usage('id: too many operands')
+            if remaining:
+                operand = remaining[0]
             break
         elif arg.startswith('-') and arg != '-':
             return usage('id: invalid option: {}'.format(arg))
-        elif operand is None: operand = arg
-        else: return usage('id: too many operands')
+        elif operand is None:
+            operand = arg
+        else:
+            return usage('id: too many operands')
+
         i += 1
+
     try:
         if operand is None:
             uid = os.getuid() if real else os.geteuid()
             gid = os.getgid() if real else os.getegid()
             user = pwd.getpwuid(uid)
             group = grp.getgrgid(gid)
-            gids = sorted(set(os.getgroups() + [gid]))
+            supplementary = os.getgroups()
         else:
             user = pwd.getpwnam(operand)
-            uid, gid = user.pw_uid, user.pw_gid
+            uid = user.pw_uid
+            gid = user.pw_gid
             group = grp.getgrgid(gid)
-            gids = sorted(set([gid] + [g.gr_gid for g in grp.getgrall() if user.pw_name in g.gr_mem]))
+            supplementary = [
+                entry.gr_gid
+                for entry in grp.getgrall()
+                if user.pw_name in entry.gr_mem
+            ]
+
+        gids = [gid]
+        for group_id in supplementary:
+            if group_id not in gids:
+                gids.append(group_id)
+
         if user_only:
             result = user.pw_name if name else str(uid)
         elif group_only:
             result = group.gr_name if name else str(gid)
         elif groups_only:
             if name:
-                result = ' '.join(grp.getgrgid(g).gr_name for g in gids)
+                names = []
+                for group_id in gids:
+                    try:
+                        names.append(grp.getgrgid(group_id).gr_name)
+                    except KeyError:
+                        names.append(str(group_id))
+                result = ' '.join(names)
             else:
-                result = ' '.join(str(g) for g in gids)
+                result = ' '.join(str(group_id) for group_id in gids)
         else:
             group_parts = []
-            for g in gids:
-                try: group_parts.append('{}({})'.format(grp.getgrgid(g).gr_name, g))
-                except KeyError: group_parts.append(str(g))
+            for group_id in gids:
+                try:
+                    group_name = grp.getgrgid(group_id).gr_name
+                    group_parts.append('{}({})'.format(group_id, group_name))
+                except KeyError:
+                    group_parts.append(str(group_id))
+
             result = 'uid={}({}) gid={}({}) groups={}'.format(
-                uid, user.pw_name, gid, group.gr_name, ','.join(group_parts))
+                uid, user.pw_name, gid, group.gr_name, ','.join(group_parts)
+            )
+
         print(result)
         return 0
+
     except (KeyError, OSError) as exc:
         error('id: {}: {}'.format(operand or 'cannot resolve identity', exc))
         return 1
@@ -946,26 +997,46 @@ def applet_id(args):
 def applet_groups(args):
     if len(args) > 1:
         return usage('groups: too many operands')
+
     if args and args[0] in ('--help', '-h'):
         print('Usage: groups [USER]')
         return 0
+
     if args and args[0] == '--version':
         print('Py-Coreutils {}'.format(VERSION))
         return 0
+
     try:
         if args:
             user = pwd.getpwnam(args[0])
             username = user.pw_name
-            gids = sorted(set([user.pw_gid] + [g.gr_gid for g in grp.getgrall() if username in g.gr_mem]))
+            primary_gid = user.pw_gid
+            supplementary = [
+                entry.gr_gid
+                for entry in grp.getgrall()
+                if username in entry.gr_mem
+            ]
         else:
-            username = pwd.getpwuid(os.geteuid()).pw_name
-            gids = sorted(set(os.getgroups() + [os.getegid()]))
+            user = pwd.getpwuid(os.geteuid())
+            username = user.pw_name
+            primary_gid = os.getegid()
+            supplementary = os.getgroups()
+
+        gids = [primary_gid]
+        for group_id in supplementary:
+            if group_id not in gids:
+                gids.append(group_id)
+
         names = []
-        for gid in gids:
-            try: names.append(grp.getgrgid(gid).gr_name)
-            except KeyError: names.append(str(gid))
-        print('{} : {}'.format(username, ' '.join(names)))
+        for group_id in gids:
+            try:
+                names.append(grp.getgrgid(group_id).gr_name)
+            except KeyError:
+                names.append(str(group_id))
+
+        print('{} {}'.format(username, ' '.join(names)))
         return 0
+
     except (KeyError, OSError) as exc:
         error('groups: {}'.format(exc))
         return 1
@@ -977,27 +1048,38 @@ def applet_nproc(args):
     i = 0
     while i < len(args):
         arg = args[i]
-        if arg == '--all': all_cpus = True
+        if arg == '--all':
+            all_cpus = True
         elif arg == '--ignore':
             i += 1
-            if i >= len(args): return usage('nproc: missing number after --ignore')
-            try: ignore = int(args[i])
-            except ValueError: return usage('nproc: invalid ignore count')
+            if i >= len(args):
+                return usage('nproc: missing number after --ignore')
+            try:
+                ignore = int(args[i])
+            except ValueError:
+                return usage('nproc: invalid ignore count')
         elif arg.startswith('--ignore='):
-            try: ignore = int(arg.split('=', 1)[1])
-            except ValueError: return usage('nproc: invalid ignore count')
+            try:
+                ignore = int(arg.split('=', 1)[1])
+            except ValueError:
+                return usage('nproc: invalid ignore count')
         elif arg in ('--help', '-h'):
             print('Usage: nproc [--all] [--ignore=N]')
             return 0
         elif arg == '--version':
             print('Py-Coreutils {}'.format(VERSION))
             return 0
-        else: return usage('nproc: unrecognized option: {}'.format(arg))
+        else:
+            return usage('nproc: unrecognized option: {}'.format(arg))
         i += 1
+
     count = os.cpu_count() or 1
     if not all_cpus and hasattr(os, 'sched_getaffinity'):
-        try: count = len(os.sched_getaffinity(0))
-        except OSError: pass
+        try:
+            count = len(os.sched_getaffinity(0))
+        except OSError:
+            pass
+
     print(max(1, count - max(0, ignore)))
     return 0
 
@@ -1011,23 +1093,32 @@ def applet_uptime(args):
             print('Py-Coreutils {}'.format(VERSION))
             return 0
         return usage('uptime: unsupported option: {}'.format(args[0]))
+
     try:
         with open('/proc/uptime', 'r', encoding='ascii') as stream:
             seconds = int(float(stream.read().split()[0]))
     except (OSError, ValueError, IndexError):
         error('uptime: cannot read system uptime')
         return 1
+
     days, seconds = divmod(seconds, 86400)
     hours, seconds = divmod(seconds, 3600)
     minutes = seconds // 60
-    duration = ('{} day{}, {:02}:{:02}'.format(days, '' if days == 1 else 's', hours, minutes)
-                if days else '{:02}:{:02}'.format(hours, minutes))
+
+    duration = (
+        '{} day{}, {:02}:{:02}'.format(
+            days, '' if days == 1 else 's', hours, minutes
+        ) if days else '{:02}:{:02}'.format(hours, minutes)
+    )
+
     now = datetime.datetime.now().strftime('%H:%M:%S')
+
     try:
         load = os.getloadavg()
         load_text = ', load average: {:.2f}, {:.2f}, {:.2f}'.format(*load)
     except (AttributeError, OSError):
         load_text = ''
+
     print(' {} up {},  0 users{}'.format(now, duration, load_text))
     return 0
 
@@ -1035,22 +1126,28 @@ def applet_uptime(args):
 def applet_tty(args):
     silent = False
     for arg in args:
-        if arg in ('-s', '--silent', '--quiet'): silent = True
+        if arg in ('-s', '--silent', '--quiet'):
+            silent = True
         elif arg in ('--help', '-h'):
             print('Usage: tty [-s]')
             return 0
         elif arg == '--version':
             print('Py-Coreutils {}'.format(VERSION))
             return 0
-        else: return usage('tty: invalid option: {}'.format(arg))
+        else:
+            return usage('tty: invalid option: {}'.format(arg))
+
     if os.isatty(0):
         if not silent:
-            try: print(os.ttyname(0))
+            try:
+                print(os.ttyname(0))
             except OSError:
                 print('not a tty')
                 return 1
         return 0
-    if not silent: print('not a tty')
+
+    if not silent:
+        print('not a tty')
     return 1
 
 
@@ -1062,19 +1159,26 @@ def applet_date(args):
     reference = None
     format_string = None
     i = 0
+
     while i < len(args):
         arg = args[i]
-        if arg in ('-u', '--utc', '--universal'): utc = True
-        elif arg in ('-I', '--iso-8601'): iso = 'date'
-        elif arg.startswith('--iso-8601='): iso = arg.split('=', 1)[1]
-        elif arg in ('-R', '--rfc-email'): rfc = True
+        if arg in ('-u', '--utc', '--universal'):
+            utc = True
+        elif arg in ('-I', '--iso-8601'):
+            iso = 'date'
+        elif arg.startswith('--iso-8601='):
+            iso = arg.split('=', 1)[1]
+        elif arg in ('-R', '--rfc-email'):
+            rfc = True
         elif arg in ('-d', '--date'):
             i += 1
-            if i >= len(args): return usage('date: missing date string')
+            if i >= len(args):
+                return usage('date: missing date string')
             date_value = args[i]
         elif arg in ('-r', '--reference'):
             i += 1
-            if i >= len(args): return usage('date: missing reference file')
+            if i >= len(args):
+                return usage('date: missing reference file')
             reference = args[i]
         elif arg in ('--help', '-h'):
             print('Usage: date [-u] [-d DATE] [-r FILE] [-I[=TIMESPEC]] [-R] [+FORMAT]')
@@ -1082,48 +1186,64 @@ def applet_date(args):
         elif arg == '--version':
             print('Py-Coreutils {}'.format(VERSION))
             return 0
-        elif arg.startswith('+'): format_string = arg[1:]
-        elif arg.startswith('-'): return usage('date: invalid option: {}'.format(arg))
-        else: return usage('date: setting the system clock is not supported')
+        elif arg.startswith('+'):
+            format_string = arg[1:]
+        elif arg.startswith('-'):
+            return usage('date: invalid option: {}'.format(arg))
+        else:
+            return usage('date: setting the system clock is not supported')
         i += 1
+
     try:
         tz = datetime.timezone.utc if utc else None
+
         if reference is not None:
             value = datetime.datetime.fromtimestamp(os.stat(reference).st_mtime, tz)
         elif date_value is not None:
             parsed = date_value.replace('Z', '+00:00')
-            try: value = datetime.datetime.fromisoformat(parsed)
+            try:
+                value = datetime.datetime.fromisoformat(parsed)
             except ValueError:
                 value = None
                 for fmt in ('%Y-%m-%d', '%Y-%m-%d %H:%M:%S'):
                     try:
                         value = datetime.datetime.strptime(date_value, fmt)
                         break
-                    except ValueError: pass
-                if value is None: raise ValueError('unsupported date format')
+                    except ValueError:
+                        pass
+                if value is None:
+                    raise ValueError('unsupported date format')
             if utc:
-                if value.tzinfo is None: value = value.replace(tzinfo=datetime.timezone.utc)
+                if value.tzinfo is None:
+                    value = value.replace(tzinfo=datetime.timezone.utc)
                 value = value.astimezone(datetime.timezone.utc)
         else:
             value = datetime.datetime.now(tz)
+
         if iso:
             if iso not in ('date', 'hours', 'minutes', 'seconds', 'ns'):
                 return usage('date: invalid ISO-8601 timespec: {}'.format(iso))
             formats = {
-                'date': '%Y-%m-%d', 'hours': '%Y-%m-%dT%H%z',
-                'minutes': '%Y-%m-%dT%H:%M%z', 'seconds': '%Y-%m-%dT%H:%M:%S%z',
+                'date': '%Y-%m-%d',
+                'hours': '%Y-%m-%dT%H%z',
+                'minutes': '%Y-%m-%dT%H:%M%z',
+                'seconds': '%Y-%m-%dT%H:%M:%S%z',
                 'ns': '%Y-%m-%dT%H:%M:%S.%f%z',
             }
             output = value.strftime(formats[iso])
-        elif rfc: output = value.strftime('%a, %d %b %Y %H:%M:%S %z')
-        elif format_string is not None: output = value.strftime(format_string)
-        else: output = value.strftime('%a %b %d %H:%M:%S %Z %Y')
+        elif rfc:
+            output = value.strftime('%a, %d %b %Y %H:%M:%S %z')
+        elif format_string is not None:
+            output = value.strftime(format_string)
+        else:
+            output = value.strftime('%a %b %d %H:%M:%S %Z %Y')
+
         print(output)
         return 0
+
     except (OSError, ValueError) as exc:
         error('date: {}'.format(exc))
         return 1
-
 
 
 # Text-processing utilities
@@ -1131,16 +1251,19 @@ def applet_date(args):
 def _text_input(files):
     if not files:
         return sys.stdin.read()
+
     chunks = []
     for name in files:
         try:
             if name == "-":
                 chunks.append(sys.stdin.read())
             else:
-                with open(name, "r", encoding="utf-8", errors="surrogateescape", newline="") as f:
-                    chunks.append(f.read())
+                with open(name, "r", encoding="utf-8",
+                          errors="surrogateescape", newline="") as stream:
+                    chunks.append(stream.read())
         except OSError as exc:
             error("{}: {}".format(name, exc))
+
     return "".join(chunks)
 
 
@@ -1165,23 +1288,29 @@ def _parse_ranges(spec):
 
 
 def _in_ranges(n, ranges):
-    return any(n >= start and (end is None or n <= end) for start, end in ranges)
+    return any(n >= start and (end is None or n <= end)
+               for start, end in ranges)
 
 
 def applet_cut(args):
     mode, spec, delim, only_delimited = None, None, "\t", False
     output_delim = None
     files, i = [], 0
+
     try:
         while i < len(args):
             a = args[i]
             if a in ("-b", "-c", "-f"):
                 i += 1
+                if i >= len(args):
+                    raise ValueError("missing list after {}".format(a))
                 mode, spec = a[1:], args[i]
             elif a.startswith(("-b", "-c", "-f")) and len(a) > 2:
                 mode, spec = a[1], a[2:]
             elif a in ("-d", "--delimiter"):
                 i += 1
+                if i >= len(args):
+                    raise ValueError("missing delimiter")
                 delim = args[i]
             elif a.startswith("--delimiter="):
                 delim = a.split("=", 1)[1]
@@ -1191,6 +1320,8 @@ def applet_cut(args):
                 only_delimited = True
             elif a == "--output-delimiter":
                 i += 1
+                if i >= len(args):
+                    raise ValueError("missing output delimiter")
                 output_delim = args[i]
             elif a.startswith("--output-delimiter="):
                 output_delim = a.split("=", 1)[1]
@@ -1204,25 +1335,38 @@ def applet_cut(args):
             else:
                 files.append(a)
             i += 1
+
         if mode is None:
             return usage("cut: one of -b, -c or -f must be specified")
+
         ranges = _parse_ranges(spec)
         text = _text_input(files)
+
         for line in text.splitlines(True):
             body = line[:-1] if line.endswith("\n") else line
             ending = "\n" if line.endswith("\n") else ""
+
             if mode == "f":
                 if delim not in body:
                     if not only_delimited:
                         sys.stdout.write(body + ending)
                     continue
                 fields = body.split(delim)
-                selected = [v for n, v in enumerate(fields, 1) if _in_ranges(n, ranges)]
-                sys.stdout.write((output_delim if output_delim is not None else delim).join(selected) + ending)
+                selected = [
+                    value for n, value in enumerate(fields, 1)
+                    if _in_ranges(n, ranges)
+                ]
+                separator = output_delim if output_delim is not None else delim
+                sys.stdout.write(separator.join(selected) + ending)
             else:
-                selected = "".join(ch for n, ch in enumerate(body, 1) if _in_ranges(n, ranges))
+                selected = "".join(
+                    char for n, char in enumerate(body, 1)
+                    if _in_ranges(n, ranges)
+                )
                 sys.stdout.write(selected + ending)
+
         return 0
+
     except (ValueError, IndexError) as exc:
         return usage("cut: {}".format(exc))
 
@@ -1231,29 +1375,42 @@ def applet_sort(args):
     reverse = unique = numeric = ignore_case = dictionary = month = False
     key_spec = None
     files, i = [], 0
+
     while i < len(args):
         a = args[i]
-        if a in ("-r", "--reverse"): reverse = True
-        elif a in ("-u", "--unique"): unique = True
-        elif a in ("-n", "--numeric-sort"): numeric = True
-        elif a in ("-f", "--ignore-case"): ignore_case = True
-        elif a in ("-d", "--dictionary-order"): dictionary = True
-        elif a in ("-M", "--month-sort"): month = True
+        if a in ("-r", "--reverse"):
+            reverse = True
+        elif a in ("-u", "--unique"):
+            unique = True
+        elif a in ("-n", "--numeric-sort"):
+            numeric = True
+        elif a in ("-f", "--ignore-case"):
+            ignore_case = True
+        elif a in ("-d", "--dictionary-order"):
+            dictionary = True
+        elif a in ("-M", "--month-sort"):
+            month = True
         elif a in ("-k", "--key"):
             i += 1
-            if i >= len(args): return usage("sort: missing key")
+            if i >= len(args):
+                return usage("sort: missing key")
             key_spec = args[i]
-        elif a.startswith("-k"): key_spec = a[2:]
+        elif a.startswith("-k"):
+            key_spec = a[2:]
         elif a in ("-o", "--output"):
             i += 1
-            if i >= len(args): return usage("sort: missing output file")
+            if i >= len(args):
+                return usage("sort: missing output file")
             output = args[i]
         elif a.startswith("-"):
             return usage("sort: invalid option {}".format(a))
-        else: files.append(a)
+        else:
+            files.append(a)
         i += 1
+
     text = _text_input(files)
     lines = text.splitlines()
+
     def key(line):
         value = line
         if key_spec:
@@ -1261,20 +1418,38 @@ def applet_sort(args):
                 start = int(key_spec.split(",", 1)[0].split(".", 1)[0])
                 endpart = key_spec.split(",", 1)[1] if "," in key_spec else None
                 fields = line.split()
-                value = " ".join(fields[max(0, start - 1):int(endpart.split(".", 1)[0]) if endpart else None])
+                value = " ".join(
+                    fields[max(0, start - 1):
+                           int(endpart.split(".", 1)[0]) if endpart else None]
+                )
             except (ValueError, IndexError):
                 pass
+
         if numeric:
-            m = re.match(r"^[\s]*[+-]?(?:\d+(?:\.\d*)?|\.\d+)", value)
-            try: return float(m.group(0)) if m else 0.0
-            except ValueError: return 0.0
-        if ignore_case: value = value.casefold()
-        if dictionary: value = "".join(c for c in value if c.isalnum() or c.isspace())
+            match = re.match(
+                r"^[\s]*[+-]?(?:\d+(?:\.\d*)?|\.\d+)", value
+            )
+            try:
+                return float(match.group(0)) if match else 0.0
+            except ValueError:
+                return 0.0
+
+        if ignore_case:
+            value = value.casefold()
+        if dictionary:
+            value = "".join(
+                char for char in value if char.isalnum() or char.isspace()
+            )
         if month:
-            months = ["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"]
+            months = [
+                "jan", "feb", "mar", "apr", "may", "jun",
+                "jul", "aug", "sep", "oct", "nov", "dec"
+            ]
             return months.index(value[:3].lower()) if value[:3].lower() in months else -1
         return value
+
     lines.sort(key=key, reverse=reverse)
+
     if unique:
         out, previous = [], object()
         for line in lines:
@@ -1282,64 +1457,90 @@ def applet_sort(args):
                 out.append(line)
             previous = line
         lines = out
+
     result = "".join(line + "\n" for line in lines)
+
     try:
         if 'output' in locals():
-            with open(output, "w", encoding="utf-8", errors="surrogateescape") as f: f.write(result)
-        else: sys.stdout.write(result)
+            with open(output, "w", encoding="utf-8",
+                      errors="surrogateescape") as stream:
+                stream.write(result)
+        else:
+            sys.stdout.write(result)
         return 0
     except OSError as exc:
-        error("sort: {}".format(exc)); return 2
+        error("sort: {}".format(exc))
+        return 2
 
 
 def applet_uniq(args):
     count = repeated = unique_only = ignore_case = False
     skip_fields = skip_chars = 0
     files, i = [], 0
+
     while i < len(args):
         a = args[i]
-        if a in ("-c", "--count"): count = True
-        elif a in ("-d", "--repeated"): repeated = True
-        elif a in ("-u", "--unique"): unique_only = True
-        elif a in ("-i", "--ignore-case"): ignore_case = True
+        if a in ("-c", "--count"):
+            count = True
+        elif a in ("-d", "--repeated"):
+            repeated = True
+        elif a in ("-u", "--unique"):
+            unique_only = True
+        elif a in ("-i", "--ignore-case"):
+            ignore_case = True
         elif a.startswith("-f") or a == "--skip-fields":
             if a == "--skip-fields":
                 i += 1
-                if i >= len(args): return usage("uniq: missing number")
+                if i >= len(args):
+                    return usage("uniq: missing number")
                 skip_fields = int(args[i])
-            else: skip_fields = int(a[2:] or "0")
+            else:
+                skip_fields = int(a[2:] or "0")
         elif a.startswith("-s") or a == "--skip-chars":
             if a == "--skip-chars":
                 i += 1
-                if i >= len(args): return usage("uniq: missing number")
+                if i >= len(args):
+                    return usage("uniq: missing number")
                 skip_chars = int(args[i])
-            else: skip_chars = int(a[2:] or "0")
+            else:
+                skip_chars = int(a[2:] or "0")
         elif a == "--":
-            files.extend(args[i + 1:]); break
-        elif a.startswith("-"): return usage("uniq: invalid option {}".format(a))
-        else: files.append(a)
+            files.extend(args[i + 1:])
+            break
+        elif a.startswith("-"):
+            return usage("uniq: invalid option {}".format(a))
+        else:
+            files.append(a)
         i += 1
+
     lines = _text_input(files).splitlines()
     groups = []
+
     for line in lines:
         key = line
         for _ in range(skip_fields):
             key = re.sub(r"^\s*\S+", "", key, count=1)
         key = key[skip_chars:]
-        if ignore_case: key = key.casefold()
+        if ignore_case:
+            key = key.casefold()
+
         if groups and groups[-1][2] == key:
             groups[-1][1] += 1
         else:
             groups.append([line, 1, key])
+
     for line, n, _ in groups:
-        if repeated and n < 2: continue
-        if unique_only and n != 1: continue
-        if count: print("{:7d} {}".format(n, line))
-        else: print(line)
+        if repeated and n < 2:
+            continue
+        if unique_only and n != 1:
+            continue
+        if count:
+            print("{:7d} {}".format(n, line))
+        else:
+            print(line)
+
     return 0
-
-
-def applet_wc(args):
+    def applet_wc(args):
     modes, files, i = set(), [], 0
     while i < len(args):
         a = args[i]
@@ -1351,9 +1552,11 @@ def applet_wc(args):
         elif a.startswith("-"): return usage("wc: invalid option {}".format(a))
         else: files.append(a)
         i += 1
+
     names = files or ["-"]
     totals = dict.fromkeys(("l", "w", "c", "m", "L"), 0)
     multiple = len(names) > 1
+
     for name in names:
         try:
             data = sys.stdin.buffer.read() if name == "-" else open(name, "rb").read()
@@ -1372,6 +1575,7 @@ def applet_wc(args):
             for k, v in values.items(): totals[k] += v
         except OSError as exc:
             error("wc: {}: {}".format(name, exc))
+
     if multiple:
         selected = modes or {"l", "w", "c"}
         print(" ".join(str(totals[k]) for k in ("l", "w", "c", "m", "L") if k in selected), "total")
@@ -1387,48 +1591,70 @@ def _expand_set(spec):
             result.extend(chr(n) for n in range(a, b + 1) if a <= b)
             i += 3
         else:
-            result.append(spec[i]); i += 1
+            result.append(spec[i])
+            i += 1
     return result
 
 
 def applet_tr(args):
     delete = squeeze = complement = False
     sets = []
+
     for a in args:
         if a == "-d": delete = True
         elif a == "-s": squeeze = True
-        elif a == "-c" or a == "-C": complement = True
-        elif a.startswith("-") and a != "-": return usage("tr: invalid option {}".format(a))
-        else: sets.append(a)
+        elif a in ("-c", "-C"): complement = True
+        elif a.startswith("-") and a != "-":
+            return usage("tr: invalid option {}".format(a))
+        else:
+            sets.append(a)
+
     if not sets or (not delete and len(sets) < 2):
         return usage("tr: missing operand")
+
     src = _expand_set(sets[0])
     data = sys.stdin.read()
+
     if delete:
         chars = set(src)
-        if complement: data = "".join(c for c in data if c not in chars)
-        else: data = "".join(c for c in data if c not in chars)
+        if complement:
+            data = "".join(c for c in data if c in chars)
+        else:
+            data = "".join(c for c in data if c not in chars)
     elif len(sets) >= 2:
         dst = _expand_set(sets[1])
-        if not dst: dst = [""]
+        if not dst:
+            dst = [""]
+
         if complement:
             alphabet = [chr(n) for n in range(32, 127) if chr(n) not in set(src)]
             src = alphabet
+
         if dst:
-            if len(dst) < len(src): dst.extend([dst[-1]] * (len(src) - len(dst)))
+            if len(dst) < len(src):
+                dst.extend([dst[-1]] * (len(src) - len(dst)))
             data = data.translate(str.maketrans({a: b for a, b in zip(src, dst)}))
+
     if squeeze:
         squeeze_chars = set(_expand_set(sets[-1]))
-        data = re.sub(r"(.)\1+", lambda m: m.group(1) if m.group(1) in squeeze_chars else m.group(0), data, flags=re.S)
+        data = re.sub(
+            r"(.)\1+",
+            lambda m: m.group(1) if m.group(1) in squeeze_chars else m.group(0),
+            data,
+            flags=re.S
+        )
+
     sys.stdout.write(data)
     return 0
 
 
 def _tab_width(spec, column):
     stops = sorted(int(x) for x in spec.split(",") if x)
-    if not stops: return 8 - (column % 8)
+    if not stops:
+        return 8 - (column % 8)
     for stop in stops:
-        if stop > column: return stop - column
+        if stop > column:
+            return stop - column
     interval = stops[-1] - stops[-2] if len(stops) > 1 else stops[-1]
     return interval - ((column - stops[-1]) % interval)
 
@@ -1437,44 +1663,66 @@ def applet_expand(args):
     tabs = "8"
     initial_only = False
     files, i = [], 0
+
     while i < len(args):
         a = args[i]
         if a in ("-t", "--tabs"):
             i += 1
-            if i >= len(args): return usage("expand: missing tab size")
+            if i >= len(args):
+                return usage("expand: missing tab size")
             tabs = args[i]
-        elif a.startswith("--tabs="): tabs = a.split("=", 1)[1]
-        elif a == "-i": initial_only = True
-        elif a.startswith("-"): return usage("expand: invalid option {}".format(a))
-        else: files.append(a)
+        elif a.startswith("--tabs="):
+            tabs = a.split("=", 1)[1]
+        elif a == "-i":
+            initial_only = True
+        elif a.startswith("-"):
+            return usage("expand: invalid option {}".format(a))
+        else:
+            files.append(a)
         i += 1
+
     text = _text_input(files)
     out, col, leading = [], 0, True
+
     for ch in text:
         if ch == "\n" or ch == "\r":
-            out.append(ch); col = 0; leading = True
+            out.append(ch)
+            col = 0
+            leading = True
         elif ch == "\t" and not (initial_only and not leading):
-            width = _tab_width(tabs, col); out.append(" " * width); col += width
+            width = _tab_width(tabs, col)
+            out.append(" " * width)
+            col += width
         else:
-            out.append(ch); col += 1
-            if ch != " ": leading = False
-    sys.stdout.write("".join(out)); return 0
+            out.append(ch)
+            col += 1
+            if ch != " ":
+                leading = False
+
+    sys.stdout.write("".join(out))
+    return 0
 
 
 def applet_unexpand(args):
     tabs = "8"
     all_blanks = False
     files, i = [], 0
+
     while i < len(args):
         a = args[i]
         if a in ("-t", "--tabs"):
             i += 1
-            if i >= len(args): return usage("unexpand: missing tab size")
+            if i >= len(args):
+                return usage("unexpand: missing tab size")
             tabs = args[i]
-        elif a.startswith("--tabs="): tabs = a.split("=", 1)[1]
-        elif a in ("-a", "--all"): all_blanks = True
-        elif a.startswith("-"): return usage("unexpand: invalid option {}".format(a))
-        else: files.append(a)
+        elif a.startswith("--tabs="):
+            tabs = a.split("=", 1)[1]
+        elif a in ("-a", "--all"):
+            all_blanks = True
+        elif a.startswith("-"):
+            return usage("unexpand: invalid option {}".format(a))
+        else:
+            files.append(a)
         i += 1
 
     out = []
@@ -1485,6 +1733,7 @@ def applet_unexpand(args):
         converted = []
         col = 0
         pos = 0
+
         while pos < limit:
             ch = body[pos]
             if ch == " ":
@@ -1492,6 +1741,7 @@ def applet_unexpand(args):
                 while pos + run < limit and body[pos + run] == " ":
                     run += 1
                 run_length = run
+
                 while run > 0:
                     width = _tab_width(tabs, col)
                     if width > 1 and width <= run:
@@ -1502,6 +1752,7 @@ def applet_unexpand(args):
                         converted.append(" ")
                         col += 1
                         run -= 1
+
                 pos += run_length
             elif ch == "\t":
                 converted.append("\t")
@@ -1511,7 +1762,9 @@ def applet_unexpand(args):
                 converted.append(ch)
                 col += 1
                 pos += 1
+
         out.append("".join(converted) + body[limit:] + ending)
+
     sys.stdout.write("".join(out))
     return 0
 
@@ -1519,29 +1772,43 @@ def applet_unexpand(args):
 def applet_fold(args):
     width, spaces = 80, False
     files, i = [], 0
+
     while i < len(args):
         a = args[i]
         if a in ("-w", "--width"):
             i += 1
-            if i >= len(args): return usage("fold: missing width")
+            if i >= len(args):
+                return usage("fold: missing width")
             width = int(args[i])
-        elif a.startswith("-w"): width = int(a[2:])
-        elif a == "-s": spaces = True
-        elif a.startswith("-"): return usage("fold: invalid option {}".format(a))
-        else: files.append(a)
+        elif a.startswith("-w"):
+            width = int(a[2:])
+        elif a == "-s":
+            spaces = True
+        elif a.startswith("-"):
+            return usage("fold: invalid option {}".format(a))
+        else:
+            files.append(a)
         i += 1
-    if width < 1: return usage("fold: width must be positive")
+
+    if width < 1:
+        return usage("fold: width must be positive")
+
     text = _text_input(files)
     for line in text.splitlines(True):
         ending = "\n" if line.endswith("\n") else ""
         body = line[:-1] if ending else line
+
         while len(body) > width:
             cut = width
             if spaces:
                 pos = body.rfind(" ", 0, width + 1)
-                if pos > 0: cut = pos + 1
-            sys.stdout.write(body[:cut] + "\n"); body = body[cut:]
+                if pos > 0:
+                    cut = pos + 1
+            sys.stdout.write(body[:cut] + "\n")
+            body = body[cut:]
+
         sys.stdout.write(body + ending)
+
     return 0
 
 
@@ -1551,32 +1818,42 @@ def applet_nl(args):
     body_number = True
     files = []
     i = 0
+
     while i < len(args):
         a = args[i]
         if a in ("-b", "--body-numbering"):
             i += 1
-            if i >= len(args): return usage("nl: missing body numbering style")
+            if i >= len(args):
+                return usage("nl: missing body numbering style")
             body_number = args[i] != "a"
         elif a in ("-v", "--starting-line-number"):
             i += 1
-            if i >= len(args): return usage("nl: missing starting number")
+            if i >= len(args):
+                return usage("nl: missing starting number")
             number = int(args[i])
         elif a in ("-w", "--number-width"):
             i += 1
-            if i >= len(args): return usage("nl: missing width")
+            if i >= len(args):
+                return usage("nl: missing width")
             width = int(args[i])
         elif a in ("-s", "--number-separator"):
             i += 1
-            if i >= len(args): return usage("nl: missing separator")
+            if i >= len(args):
+                return usage("nl: missing separator")
             sep = args[i]
-        elif a.startswith("-"): return usage("nl: invalid option {}".format(a))
-        else: files.append(a)
+        elif a.startswith("-"):
+            return usage("nl: invalid option {}".format(a))
+        else:
+            files.append(a)
         i += 1
+
     for line in _text_input(files).splitlines(True):
         if line.strip() or body_number:
             print("{:>{}}{}{}".format(number, width, sep, line.rstrip("\n")))
             number += 1
-        else: print(" " * width + sep + line.rstrip("\n"))
+        else:
+            print(" " * width + sep + line.rstrip("\n"))
+
     return 0
 
 
@@ -1584,27 +1861,39 @@ def applet_paste(args):
     serial = False
     delim = "\t"
     files, i = [], 0
+
     while i < len(args):
         a = args[i]
-        if a == "-s": serial = True
+        if a == "-s":
+            serial = True
         elif a in ("-d", "--delimiters"):
             i += 1
-            if i >= len(args): return usage("paste: missing delimiter")
+            if i >= len(args):
+                return usage("paste: missing delimiter")
             delim = args[i]
-        elif a.startswith("-d"): delim = a[2:]
-        elif a.startswith("-"): return usage("paste: invalid option {}".format(a))
-        else: files.append(a)
+        elif a.startswith("-d"):
+            delim = a[2:]
+        elif a.startswith("-"):
+            return usage("paste: invalid option {}".format(a))
+        else:
+            files.append(a)
         i += 1
+
     names = files or ["-"]
     streams = []
+
     for name in names:
         try:
-            if name == "-": streams.append(sys.stdin.read().splitlines())
+            if name == "-":
+                streams.append(sys.stdin.read().splitlines())
             else:
-                with open(name, "r", encoding="utf-8", errors="surrogateescape") as f:
+                with open(name, "r", encoding="utf-8",
+                          errors="surrogateescape") as f:
                     streams.append(f.read().splitlines())
         except OSError as exc:
-            error("paste: {}: {}".format(name, exc)); return 1
+            error("paste: {}: {}".format(name, exc))
+            return 1
+
     if serial:
         for lines in streams:
             sys.stdout.write((delim * max(0, len(lines) - 1)).join(lines) + "\n")
@@ -1613,6 +1902,7 @@ def applet_paste(args):
         for row in range(height):
             vals = [x[row] if row < len(x) else "" for x in streams]
             sys.stdout.write(delim.join(vals) + "\n")
+
     return 0
 
 
@@ -1627,6 +1917,7 @@ def _sum_files(args, algorithm):
     check = quiet = status_only = False
     files = []
     i = 0
+
     while i < len(args):
         arg = args[i]
         if arg in ("-c", "--check"):
@@ -1655,23 +1946,34 @@ def _sum_files(args, algorithm):
         if not files:
             files = ["-"]
         result = 0
+
         for manifest in files:
             try:
-                lines = _sum_read(manifest).decode("utf-8", "surrogateescape").splitlines()
+                lines = _sum_read(manifest).decode(
+                    "utf-8", "surrogateescape"
+                ).splitlines()
             except OSError as exc:
                 print("{}: {}".format(algorithm + "sum", exc), file=sys.stderr)
                 result = 1
                 continue
+
             for line in lines:
                 match = re.match(r"^([0-9a-fA-F]+) [ *](.*)$", line)
                 if not match:
-                    print("{}: {}: improperly formatted checksum line".format(algorithm + "sum", manifest), file=sys.stderr)
+                    print(
+                        "{}: {}: improperly formatted checksum line".format(
+                            algorithm + "sum", manifest
+                        ),
+                        file=sys.stderr
+                    )
                     result = 1
                     continue
+
                 expected, filename = match.groups()
                 try:
                     actual = hashlib.new(algorithm, _sum_read(filename)).hexdigest()
                     ok = actual.lower() == expected.lower()
+
                     if not status_only and (ok or not quiet):
                         print("{}: {}".format(filename, "OK" if ok else "FAILED"))
                     if not ok:
@@ -1681,10 +1983,12 @@ def _sum_files(args, algorithm):
                         print("{}: FAILED open or read".format(filename))
                     print("{}: {}".format(algorithm + "sum", exc), file=sys.stderr)
                     result = 1
+
         return result
 
     if not files:
         files = ["-"]
+
     result = 0
     for filename in files:
         try:
@@ -1693,6 +1997,7 @@ def _sum_files(args, algorithm):
         except (OSError, ValueError) as exc:
             print("{}: {}: {}".format(algorithm + "sum", filename, exc), file=sys.stderr)
             result = 1
+
     return result
 
 
@@ -1722,6 +2027,7 @@ def _base_codec(args, kind):
     wrap = 76
     files = []
     i = 0
+
     while i < len(args):
         arg = args[i]
         if arg in ("-d", "--decode"):
@@ -1735,14 +2041,16 @@ def _base_codec(args, kind):
                 return 2
             try:
                 wrap = int(args[i])
-                if wrap < 0: raise ValueError
+                if wrap < 0:
+                    raise ValueError
             except ValueError:
                 print("{}: invalid wrap size".format(name), file=sys.stderr)
                 return 2
         elif arg.startswith("--wrap="):
             try:
                 wrap = int(arg.split("=", 1)[1])
-                if wrap < 0: raise ValueError
+                if wrap < 0:
+                    raise ValueError
             except ValueError:
                 print("{}: invalid wrap size".format(name), file=sys.stderr)
                 return 2
@@ -1761,6 +2069,7 @@ def _base_codec(args, kind):
 
     try:
         data = b"".join(_sum_read(f) for f in files) if files else sys.stdin.buffer.read()
+
         if kind == "base64":
             if decode:
                 if ignore_garbage:
@@ -1779,13 +2088,20 @@ def _base_codec(args, kind):
                 output = base64.b32decode(data, casefold=True)
             else:
                 output = base64.b32encode(data)
+
         if decode:
             sys.stdout.buffer.write(output)
         elif wrap == 0:
             sys.stdout.buffer.write(output + b"\n")
         else:
-            sys.stdout.buffer.write(b"\n".join(output[j:j + wrap] for j in range(0, len(output), wrap)) + b"\n")
+            sys.stdout.buffer.write(
+                b"\n".join(
+                    output[j:j + wrap] for j in range(0, len(output), wrap)
+                ) + b"\n"
+            )
+
         return 0
+
     except (OSError, ValueError) as exc:
         print("{}: {}".format(name, exc), file=sys.stderr)
         return 1
@@ -1800,11 +2116,21 @@ def applet_base32(args):
 
 
 def _base32hex_encode(data):
-    return base64.b32encode(data).translate(bytes.maketrans(b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", b"0123456789ABCDEFGHIJKLMNOPQRSTUV"))
+    return base64.b32encode(data).translate(
+        bytes.maketrans(
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567",
+            b"0123456789ABCDEFGHIJKLMNOPQRSTUV"
+        )
+    )
 
 
 def _base32hex_decode(data):
-    normalized = data.upper().translate(bytes.maketrans(b"0123456789ABCDEFGHIJKLMNOPQRSTUV", b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"))
+    normalized = data.upper().translate(
+        bytes.maketrans(
+            b"0123456789ABCDEFGHIJKLMNOPQRSTUV",
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+        )
+    )
     return base64.b32decode(normalized)
 
 
@@ -1816,10 +2142,12 @@ def applet_basenc(args):
         "base64": (base64.b64encode, base64.b64decode),
         "base64url": (base64.urlsafe_b64encode, base64.urlsafe_b64decode),
     }
+
     selected = None
     decode = ignore_garbage = False
     files = []
     i = 0
+
     while i < len(args):
         arg = args[i]
         if arg.startswith("--base"):
@@ -1840,23 +2168,36 @@ def applet_basenc(args):
             print("basenc: invalid option {}".format(arg), file=sys.stderr)
             return 2
         i += 1
+
     if selected not in mapping:
-        print("basenc: select a supported encoding with --base16, --base32, --base32hex, --base64 or --base64url", file=sys.stderr)
+        print(
+            "basenc: select a supported encoding with --base16, --base32, "
+            "--base32hex, --base64 or --base64url",
+            file=sys.stderr
+        )
         return 2
+
     try:
         data = b"".join(_sum_read(f) for f in files) if files else sys.stdin.buffer.read()
         encoder, decoder = mapping[selected]
+
         if decode:
             if ignore_garbage:
-                allowed = rb"[^A-Fa-f0-9=]" if selected == "base16" else rb"[^A-Za-z0-9+/=_-]"
+                allowed = (
+                    rb"[^A-Fa-f0-9=]"
+                    if selected == "base16"
+                    else rb"[^A-Za-z0-9+/=_-]"
+                )
                 data = re.sub(allowed, b"", data)
             else:
                 data = re.sub(rb"[\t\r\n\v\f ]", b"", data)
             output = decoder(data)
         else:
             output = encoder(data) + b"\n"
+
         sys.stdout.buffer.write(output)
         return 0
+
     except (OSError, ValueError) as exc:
         print("basenc: {}".format(exc), file=sys.stderr)
         return 1
@@ -1865,6 +2206,7 @@ def applet_basenc(args):
 def applet_cksum(args):
     files = []
     i = 0
+
     while i < len(args):
         arg = args[i]
         if arg in ("--help", "-h"):
@@ -1881,29 +2223,42 @@ def applet_cksum(args):
             return 2
         files.append(arg)
         i += 1
+
     if not files:
         files = ["-"]
+
     status = 0
     for name in files:
         try:
             data = _sum_read(name)
             crc = 0
+
             for byte in data:
                 crc ^= byte << 24
                 for _ in range(8):
-                    crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if crc & 0x80000000 else (crc << 1) & 0xFFFFFFFF
+                    if crc & 0x80000000:
+                        crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF
+                    else:
+                        crc = (crc << 1) & 0xFFFFFFFF
+
             length = len(data)
             n = length
             while n:
                 crc ^= (n & 0xFF) << 24
                 for _ in range(8):
-                    crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF if crc & 0x80000000 else (crc << 1) & 0xFFFFFFFF
+                    if crc & 0x80000000:
+                        crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF
+                    else:
+                        crc = (crc << 1) & 0xFFFFFFFF
                 n >>= 8
+
             crc = (~crc) & 0xFFFFFFFF
             print("{} {} {}".format(crc, length, "-" if name == "-" else name))
+
         except OSError as exc:
             print("cksum: {}: {}".format(name, exc), file=sys.stderr)
             status = 1
+
     return status
 
 
@@ -1913,82 +2268,131 @@ def applet_numfmt(args):
     suffix = ""
     numbers = []
     i = 0
+
     while i < len(args):
         a = args[i]
         if a in ("--to=si", "--to=iec", "--to=iec-i", "--to=none"):
             to_unit = a.split("=", 1)[1]
-        elif a.startswith("--to="): to_unit = a.split("=", 1)[1]
-        elif a.startswith("--from="): from_unit = a.split("=", 1)[1]
-        elif a in ("--grouping",): grouping = 1
+        elif a.startswith("--to="):
+            to_unit = a.split("=", 1)[1]
+        elif a.startswith("--from="):
+            from_unit = a.split("=", 1)[1]
+        elif a == "--grouping":
+            grouping = 1
         elif a.startswith("--padding="):
-            try: padding = int(a.split("=", 1)[1])
-            except ValueError: return 2
-        elif a.startswith("--suffix="): suffix = a.split("=", 1)[1]
+            try:
+                padding = int(a.split("=", 1)[1])
+            except ValueError:
+                return 2
+        elif a.startswith("--suffix="):
+            suffix = a.split("=", 1)[1]
         elif a in ("--help", "-h"):
-            print("Usage: numfmt [--to=UNIT] [--from=UNIT] [NUMBER]..."); return 0
+            print("Usage: numfmt [--to=UNIT] [--from=UNIT] [NUMBER]...")
+            return 0
         elif a == "--version":
-            print("Py-Coreutils 0.5.0"); return 0
+            print("Py-Coreutils 0.5.0")
+            return 0
         elif a.startswith("-"):
-            print("numfmt: invalid option {}".format(a), file=sys.stderr); return 2
-        else: numbers.append(a)
+            print("numfmt: invalid option {}".format(a), file=sys.stderr)
+            return 2
+        else:
+            numbers.append(a)
         i += 1
 
-    factors = {"": 1, "none": 1, "si": 1000, "iec": 1024, "iec-i": 1024}
+    factors = {
+        "": 1,
+        "none": 1,
+        "si": 1000,
+        "iec": 1024,
+        "iec-i": 1024,
+    }
+
     def parse(value):
-        m = re.fullmatch(r"\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*([A-Za-z]*)\s*", value)
-        if not m: raise ValueError("invalid number: {}".format(value))
+        m = re.fullmatch(
+            r"\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*([A-Za-z]*)\s*",
+            value
+        )
+        if not m:
+            raise ValueError("invalid number: {}".format(value))
+
         number, unit = m.groups()
         multiplier = 1
+
         if unit:
             u = unit.upper()
-            if u in ("K", "KB"): multiplier = 1000
-            elif u in ("M", "MB"): multiplier = 1000 ** 2
-            elif u in ("G", "GB"): multiplier = 1000 ** 3
-            elif u in ("T", "TB"): multiplier = 1000 ** 4
-            elif u in ("KI", "KIB"): multiplier = 1024
-            elif u in ("MI", "MIB"): multiplier = 1024 ** 2
-            elif u in ("GI", "GIB"): multiplier = 1024 ** 3
-            elif u in ("TI", "TIB"): multiplier = 1024 ** 4
-            else: raise ValueError("unknown unit: {}".format(unit))
+            if u in ("K", "KB"):
+                multiplier = 1000
+            elif u in ("M", "MB"):
+                multiplier = 1000 ** 2
+            elif u in ("G", "GB"):
+                multiplier = 1000 ** 3
+            elif u in ("T", "TB"):
+                multiplier = 1000 ** 4
+            elif u in ("KI", "KIB"):
+                multiplier = 1024
+            elif u in ("MI", "MIB"):
+                multiplier = 1024 ** 2
+            elif u in ("GI", "GIB"):
+                multiplier = 1024 ** 3
+            elif u in ("TI", "TIB"):
+                multiplier = 1024 ** 4
+            else:
+                raise ValueError("unknown unit: {}".format(unit))
+
         return float(number) * multiplier
+
     def format_number(value):
-        if to_unit in (None, "none"): result = "{:g}".format(value)
+        if to_unit in (None, "none"):
+            result = "{:g}".format(value)
         else:
             base = 1000 if to_unit == "si" else 1024
+
             if to_unit == "si":
                 units = ("", "k", "M", "G", "T", "P", "E")
             elif to_unit == "iec-i":
                 units = ("", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei")
-            else:  # GNU numfmt --to=iec uses K, M, G, ...
+            else:
                 units = ("", "K", "M", "G", "T", "P", "E")
+
             n, idx = float(value), 0
             while abs(n) >= base and idx < len(units) - 1:
-                n /= base; idx += 1
+                n /= base
+                idx += 1
+
             result = "{:.1f}{}".format(n, units[idx])
+
         if grouping and result.replace(".", "", 1).replace("-", "", 1).isdigit():
             head, dot, tail = result.partition(".")
             sign = "-" if head.startswith("-") else ""
             digits = head.lstrip("-")
             chunks = []
+
             while digits:
-                chunks.insert(0, digits[-3:]); digits = digits[:-3]
+                chunks.insert(0, digits[-3:])
+                digits = digits[:-3]
+
             result = sign + ",".join(chunks) + (dot + tail if dot else "")
+
         if padding:
             result = result.rjust(abs(padding))
+
         return result + suffix
 
     try:
-        if not numbers: numbers = sys.stdin.read().split()
+        if not numbers:
+            numbers = sys.stdin.read().split()
+
         for value in numbers:
             parsed = parse(value)
             if from_unit:
                 parsed /= factors.get(from_unit, 1)
             print(format_number(parsed))
+
         return 0
+
     except ValueError as exc:
-        print("numfmt: {}".format(exc), file=sys.stderr); return 2
-
-
+        print("numfmt: {}".format(exc), file=sys.stderr)
+        return 2
 
 
 APPLETS = {
@@ -2002,16 +2406,16 @@ APPLETS = {
     "sha224sum": applet_sha224sum,
     "sha256sum": applet_sha256sum,
     "sha384sum": applet_sha384sum,
-    'paste': applet_paste,
-    'nl': applet_nl,
-    'fold': applet_fold,
-    'unexpand': applet_unexpand,
-    'expand': applet_expand,
-    'tr': applet_tr,
-    'wc': applet_wc,
-    'uniq': applet_uniq,
-    'sort': applet_sort,
-    'cut': applet_cut,
+    "paste": applet_paste,
+    "nl": applet_nl,
+    "fold": applet_fold,
+    "unexpand": applet_unexpand,
+    "expand": applet_expand,
+    "tr": applet_tr,
+    "wc": applet_wc,
+    "uniq": applet_uniq,
+    "sort": applet_sort,
+    "cut": applet_cut,
     "basename": applet_basename,
     "cat": applet_cat,
     "dirname": applet_dirname,
@@ -2060,13 +2464,16 @@ Options:
   --list       List available applets
 
 Available applets:""".format(VERSION))
+
     for name in sorted(APPLETS):
         print("  " + name)
+
     return 0
 
 
 def main():
     invoked_as = os.path.basename(sys.argv[0])
+
     if invoked_as in ("coreutils", "pycoreutils", "coreutils.py", "pycoreutils.py"):
         if len(sys.argv) < 2:
             return applet_help()
@@ -2076,9 +2483,11 @@ def main():
 
     if command in ("--help", "-h", "help"):
         return applet_help()
+
     if command in ("--version", "-V", "version"):
         print("Py-Coreutils {}".format(VERSION))
         return 0
+
     if command in ("--list", "list"):
         for name in sorted(APPLETS):
             print(name)
@@ -2088,6 +2497,7 @@ def main():
     if applet is None:
         error("unknown applet: {}".format(command))
         return 127
+
     try:
         return applet(args)
     except BrokenPipeError:
@@ -2098,3 +2508,4 @@ def main():
 
 if __name__ == "__main__":
     sys.exit(main())
+    
