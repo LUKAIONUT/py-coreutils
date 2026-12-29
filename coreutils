@@ -2427,105 +2427,134 @@ def applet_cksum(args):
 
 
 def applet_numfmt(args):
-    to_unit = from_unit = None
-    grouping = padding = 0
+    from decimal import (
+        Decimal, InvalidOperation, ROUND_UP,
+        ROUND_DOWN, ROUND_CEILING, ROUND_FLOOR,
+        ROUND_HALF_UP
+    )
+
+    to_unit = None
+    from_unit = None
+    grouping = False
+    padding = 0
     suffix = ""
+    rounding = ROUND_UP
     numbers = []
     i = 0
 
+    rounding_modes = {
+        "from-zero": ROUND_UP,
+        "towards-zero": ROUND_DOWN,
+        "up": ROUND_CEILING,
+        "down": ROUND_FLOOR,
+        "nearest": ROUND_HALF_UP,
+    }
+
     while i < len(args):
         a = args[i]
-        if a in ("--to=si", "--to=iec", "--to=iec-i", "--to=none"):
-            to_unit = a.split("=", 1)[1]
-        elif a.startswith("--to="):
+
+        if a.startswith("--to="):
             to_unit = a.split("=", 1)[1]
         elif a.startswith("--from="):
             from_unit = a.split("=", 1)[1]
+        elif a.startswith("--round="):
+            mode = a.split("=", 1)[1]
+            if mode not in rounding_modes:
+                return usage("numfmt: invalid rounding method {}".format(mode))
+            rounding = rounding_modes[mode]
         elif a == "--grouping":
-            grouping = 1
+            grouping = True
         elif a.startswith("--padding="):
             try:
                 padding = int(a.split("=", 1)[1])
             except ValueError:
-                return 2
+                return usage("numfmt: invalid padding")
         elif a.startswith("--suffix="):
             suffix = a.split("=", 1)[1]
         elif a in ("--help", "-h"):
-            print("Usage: numfmt [--to=UNIT] [--from=UNIT] [NUMBER]...")
+            print("Usage: numfmt [OPTION]... [NUMBER]...")
             return 0
         elif a == "--version":
             print("Py-Coreutils 0.5.0")
             return 0
-        elif a.startswith("-"):
-            print("numfmt: invalid option {}".format(a), file=sys.stderr)
-            return 2
+        elif a == "--":
+            numbers.extend(args[i + 1:])
+            break
+        elif a.startswith("-") and a != "-":
+            return usage("numfmt: invalid option {}".format(a))
         else:
             numbers.append(a)
+
         i += 1
 
     factors = {
-        "": 1,
-        "none": 1,
-        "si": 1000,
-        "iec": 1024,
-        "iec-i": 1024,
+        "": Decimal(1),
+        "none": Decimal(1),
+        "si": Decimal(1000),
+        "iec": Decimal(1024),
+        "iec-i": Decimal(1024),
     }
 
     def parse(value):
-        m = re.fullmatch(
+        match = re.fullmatch(
             r"\s*([+-]?(?:\d+(?:\.\d*)?|\.\d+))\s*([A-Za-z]*)\s*",
             value
         )
-        if not m:
+
+        if not match:
             raise ValueError("invalid number: {}".format(value))
 
-        number, unit = m.groups()
-        multiplier = 1
+        number, unit = match.groups()
+        multiplier = Decimal(1)
+
+        units = {
+            "K": 1000, "KB": 1000,
+            "M": 1000**2, "MB": 1000**2,
+            "G": 1000**3, "GB": 1000**3,
+            "T": 1000**4, "TB": 1000**4,
+            "KI": 1024, "KIB": 1024,
+            "MI": 1024**2, "MIB": 1024**2,
+            "GI": 1024**3, "GIB": 1024**3,
+            "TI": 1024**4, "TIB": 1024**4,
+        }
 
         if unit:
-            u = unit.upper()
-            if u in ("K", "KB"):
-                multiplier = 1000
-            elif u in ("M", "MB"):
-                multiplier = 1000 ** 2
-            elif u in ("G", "GB"):
-                multiplier = 1000 ** 3
-            elif u in ("T", "TB"):
-                multiplier = 1000 ** 4
-            elif u in ("KI", "KIB"):
-                multiplier = 1024
-            elif u in ("MI", "MIB"):
-                multiplier = 1024 ** 2
-            elif u in ("GI", "GIB"):
-                multiplier = 1024 ** 3
-            elif u in ("TI", "TIB"):
-                multiplier = 1024 ** 4
-            else:
+            if unit.upper() not in units:
                 raise ValueError("unknown unit: {}".format(unit))
+            multiplier = Decimal(units[unit.upper()])
 
-        return float(number) * multiplier
+        return Decimal(number) * multiplier
 
     def format_number(value):
         if to_unit in (None, "none"):
-            result = "{:g}".format(value)
+            result = format(value, "f")
         else:
-            base = 1000 if to_unit == "si" else 1024
+            base = Decimal(1000 if to_unit == "si" else 1024)
 
             if to_unit == "si":
                 units = ("", "k", "M", "G", "T", "P", "E")
             elif to_unit == "iec-i":
                 units = ("", "Ki", "Mi", "Gi", "Ti", "Pi", "Ei")
-            else:
+            elif to_unit == "iec":
                 units = ("", "K", "M", "G", "T", "P", "E")
+            else:
+                raise ValueError("unsupported output unit: {}".format(to_unit))
 
-            n, idx = float(value), 0
-            while abs(n) >= base and idx < len(units) - 1:
+            n = value
+            index = 0
+
+            while abs(n) >= base and index < len(units) - 1:
                 n /= base
-                idx += 1
+                index += 1
 
-            result = "{:.1f}{}".format(n, units[idx])
+            # GNU numfmt: one decimal below 10, integer precision otherwise.
+            places = 1 if abs(n) < 10 else 0
+            quantum = Decimal(1).scaleb(-places)
+            n = n.quantize(quantum, rounding=rounding)
 
-        if grouping and result.replace(".", "", 1).replace("-", "", 1).isdigit():
+            result = format(n, ".{}f".format(places)) + units[index]
+
+        if grouping:
             head, dot, tail = result.partition(".")
             sign = "-" if head.startswith("-") else ""
             digits = head.lstrip("-")
@@ -2535,10 +2564,13 @@ def applet_numfmt(args):
                 chunks.insert(0, digits[-3:])
                 digits = digits[:-3]
 
-            result = sign + ",".join(chunks) + (dot + tail if dot else "")
+            result = sign + ",".join(chunks)
+            if dot:
+                result += dot + tail
 
         if padding:
-            result = result.rjust(abs(padding))
+            width = abs(padding)
+            result = result.ljust(width) if padding < 0 else result.rjust(width)
 
         return result + suffix
 
@@ -2548,13 +2580,15 @@ def applet_numfmt(args):
 
         for value in numbers:
             parsed = parse(value)
+
             if from_unit:
-                parsed /= factors.get(from_unit, 1)
+                parsed /= factors.get(from_unit, Decimal(1))
+
             print(format_number(parsed))
 
         return 0
 
-    except ValueError as exc:
+    except (ValueError, InvalidOperation) as exc:
         print("numfmt: {}".format(exc), file=sys.stderr)
         return 2
 
