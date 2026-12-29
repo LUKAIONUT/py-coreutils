@@ -1542,45 +1542,88 @@ def applet_uniq(args):
     return 0
     def applet_wc(args):
     modes, files, i = set(), [], 0
+
     while i < len(args):
         a = args[i]
-        if a in ("-l", "--lines"): modes.add("l")
-        elif a in ("-w", "--words"): modes.add("w")
-        elif a in ("-c", "--bytes"): modes.add("c")
-        elif a in ("-m", "--chars"): modes.add("m")
-        elif a in ("-L", "--max-line-length"): modes.add("L")
-        elif a.startswith("-"): return usage("wc: invalid option {}".format(a))
-        else: files.append(a)
+
+        if a in ("-l", "--lines"):
+            modes.add("l")
+        elif a in ("-w", "--words"):
+            modes.add("w")
+        elif a in ("-c", "--bytes"):
+            modes.add("c")
+        elif a in ("-m", "--chars"):
+            modes.add("m")
+        elif a in ("-L", "--max-line-length"):
+            modes.add("L")
+        elif a.startswith("-"):
+            return usage("wc: invalid option {}".format(a))
+        else:
+            files.append(a)
+
         i += 1
 
     names = files or ["-"]
     totals = dict.fromkeys(("l", "w", "c", "m", "L"), 0)
     multiple = len(names) > 1
+    status = 0
 
     for name in names:
         try:
-            data = sys.stdin.buffer.read() if name == "-" else open(name, "rb").read()
+            if name == "-":
+                data = sys.stdin.buffer.read()
+            else:
+                with open(name, "rb") as stream:
+                    data = stream.read()
+
             text = data.decode("utf-8", "surrogateescape")
+
             values = {
                 "l": data.count(b"\n"),
                 "w": len(text.split()),
                 "c": len(data),
                 "m": len(text),
-                "L": max((len(line) for line in text.splitlines()), default=0),
+                "L": max(
+                    (len(line) for line in text.splitlines()),
+                    default=0
+                ),
             }
+
             selected = modes or {"l", "w", "c"}
-            print(" ".join(str(values[k]) for k in ("l", "w", "c", "m", "L") if k in selected), end="")
-            if multiple: print(" " + name)
-            else: print()
-            for k, v in values.items(): totals[k] += v
+
+            print(
+                " ".join(
+                    str(values[k])
+                    for k in ("l", "w", "c", "m", "L")
+                    if k in selected
+                ),
+                end=""
+            )
+
+            if multiple:
+                print(" " + name)
+            else:
+                print()
+
+            for k, v in values.items():
+                totals[k] += v
+
         except OSError as exc:
             error("wc: {}: {}".format(name, exc))
+            status = 1
 
     if multiple:
         selected = modes or {"l", "w", "c"}
-        print(" ".join(str(totals[k]) for k in ("l", "w", "c", "m", "L") if k in selected), "total")
-    return 0
+        print(
+            " ".join(
+                str(totals[k])
+                for k in ("l", "w", "c", "m", "L")
+                if k in selected
+            ),
+            "total"
+        )
 
+    return status
 
 def _expand_set(spec):
     result = []
