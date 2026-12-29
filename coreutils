@@ -1476,26 +1476,44 @@ def applet_unexpand(args):
         elif a.startswith("-"): return usage("unexpand: invalid option {}".format(a))
         else: files.append(a)
         i += 1
+
     out = []
     for line in _text_input(files).splitlines(True):
         body = line.rstrip("\r\n")
         ending = line[len(body):]
         limit = len(body) if all_blanks else len(body) - len(body.lstrip(" "))
-        prefix, col = body[:limit], 0
-        converted, i = [], 0
-        while i < len(prefix):
-            next_tab = col + _tab_width(tabs, col)
-            run = 0
-            while i + run < len(prefix) and prefix[i + run] == " ":
-                run += 1
-            while run:
-                width = _tab_width(tabs, col)
-                if width <= run and width > 1:
-                    converted.append("\t"); col += width; i += width; run -= width
-                else:
-                    converted.append(" "); col += 1; i += 1; run -= 1
+        converted = []
+        col = 0
+        pos = 0
+        while pos < limit:
+            ch = body[pos]
+            if ch == " ":
+                run = 0
+                while pos + run < limit and body[pos + run] == " ":
+                    run += 1
+                run_length = run
+                while run > 0:
+                    width = _tab_width(tabs, col)
+                    if width > 1 and width <= run:
+                        converted.append("\t")
+                        col += width
+                        run -= width
+                    else:
+                        converted.append(" ")
+                        col += 1
+                        run -= 1
+                pos += run_length
+            elif ch == "\t":
+                converted.append("\t")
+                col += _tab_width(tabs, col)
+                pos += 1
+            else:
+                converted.append(ch)
+                col += 1
+                pos += 1
         out.append("".join(converted) + body[limit:] + ending)
-    sys.stdout.write("".join(out)); return 0
+    sys.stdout.write("".join(out))
+    return 0
 
 
 def applet_fold(args):
