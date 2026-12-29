@@ -616,50 +616,117 @@ def applet_touch(args):
 
 
 # cp
+
 def applet_cp(args):
     recursive = force = interactive = no_clobber = preserve = verbose = False
     paths = []
     index = 0
+
     while index < len(args):
         arg = args[index]
-        if arg == "--": paths.extend(args[index + 1:]); break
-        elif arg in ("-r", "-R", "--recursive"): recursive = True
-        elif arg in ("-f", "--force"): force = True
-        elif arg in ("-i", "--interactive"): interactive = True
-        elif arg in ("-n", "--no-clobber"): no_clobber = True
-        elif arg in ("-p", "--preserve"): preserve = True
-        elif arg in ("-v", "--verbose"): verbose = True
-        elif arg in ("--help", "-h"):
-            print("Usage: cp [-R] [-f] [-i] [-n] [-p] [-v] SOURCE... DEST"); return 0
-        elif arg == "--version":
-            print("{} {}".format(PROGRAM, VERSION)); return 0
-        elif arg.startswith("-") and arg != "-": return usage("cp: invalid option: {}".format(arg))
-        else: paths.append(arg)
+
+        if arg == "--":
+            paths.extend(args[index + 1:])
+            break
+        elif arg in ("-a", "--archive"):
+            recursive = preserve = True
+        elif arg in ("-r", "-R", "--recursive"):
+            recursive = True
+        elif arg in ("-f", "--force"):
+            force = True
+        elif arg in ("-i", "--interactive"):
+            interactive = True
+        elif arg in ("-n", "--no-clobber"):
+            no_clobber = True
+        elif arg in ("-p", "--preserve"):
+            preserve = True
+        elif arg in ("-v", "--verbose"):
+            verbose = True
+        elif arg.startswith("-") and arg != "-" and not arg.startswith("--"):
+            for option in arg[1:]:
+                if option in "rR":
+                    recursive = True
+                elif option == "a":
+                    recursive = preserve = True
+                elif option == "f":
+                    force = True
+                elif option == "i":
+                    interactive = True
+                elif option == "n":
+                    no_clobber = True
+                elif option == "p":
+                    preserve = True
+                elif option == "v":
+                    verbose = True
+                else:
+                    return usage("cp: invalid option: -{}".format(option))
+        elif arg.startswith("-") and arg != "-":
+            return usage("cp: invalid option: {}".format(arg))
+        else:
+            paths.append(arg)
+
         index += 1
-    if len(paths) < 2: return usage("cp: missing destination operand")
+
+    if len(paths) < 2:
+        return usage("cp: missing destination operand")
+
     sources, destination = paths[:-1], paths[-1]
-    if len(sources) > 1 and not os.path.isdir(destination): return usage("cp: destination must be a directory")
+
+    if len(sources) > 1 and not os.path.isdir(destination):
+        return usage("cp: destination must be a directory")
+
     status = 0
+
     for source in sources:
-        target = os.path.join(destination, os.path.basename(source.rstrip(os.sep))) if os.path.isdir(destination) else destination
+        target = (
+            os.path.join(destination, os.path.basename(source.rstrip(os.sep)))
+            if os.path.isdir(destination)
+            else destination
+        )
+
         try:
             if os.path.isdir(source) and not os.path.islink(source):
-                if not recursive: raise IsADirectoryError(source)
-                if os.path.exists(target): raise FileExistsError(target)
-                shutil.copytree(source, target, symlinks=True, copy_function=shutil.copy2 if preserve else shutil.copy)
-            else:
+                if not recursive:
+                    raise IsADirectoryError(source)
+
                 if os.path.exists(target):
-                    if no_clobber: continue
+                    raise FileExistsError(target)
+
+                shutil.copytree(
+                    source,
+                    target,
+                    symlinks=True,
+                    copy_function=shutil.copy2 if preserve else shutil.copy
+                )
+            else:
+                if os.path.lexists(target):
+                    if no_clobber:
+                        continue
+
                     if interactive:
                         answer = input("cp: overwrite '{}'? ".format(target))
-                        if answer.lower() not in ("y", "yes"): continue
-                    if os.path.isdir(target): raise IsADirectoryError(target)
-                (shutil.copy2 if preserve else shutil.copy)(source, target)
-            if verbose: print("'{}' -> '{}'".format(source, target))
-        except OSError as exc:
-            error("cp: {}: {}".format(source, exc)); status = 1
-    return status
+                        if answer.lower() not in ("y", "yes"):
+                            continue
 
+                    if os.path.isdir(target) and not os.path.islink(target):
+                        raise IsADirectoryError(target)
+
+                if os.path.islink(source) and preserve:
+                    if os.path.lexists(target):
+                        os.unlink(target)
+                    os.symlink(os.readlink(source), target)
+                else:
+                    copy_func = shutil.copy2 if preserve else shutil.copy
+                    copy_func(source, target, follow_symlinks=not preserve)
+
+            if verbose:
+                print("'{}' -> '{}'".format(source, target))
+
+        except OSError as exc:
+            error("cp: {}: {}".format(source, exc))
+            status = 1
+
+    return status
 
 # mv
 def applet_mv(args):
@@ -702,40 +769,94 @@ def applet_mv(args):
 
 
 # ln
+
 def applet_ln(args):
     symbolic = force = no_dereference = verbose = False
     paths = []
     index = 0
+
     while index < len(args):
         arg = args[index]
-        if arg == "--": paths.extend(args[index + 1:]); break
-        elif arg in ("-s", "--symbolic"): symbolic = True
-        elif arg in ("-f", "--force"): force = True
-        elif arg in ("-n", "--no-dereference"): no_dereference = True
-        elif arg in ("-v", "--verbose"): verbose = True
+
+        if arg == "--":
+            paths.extend(args[index + 1:])
+            break
+        elif arg in ("--symbolic",):
+            symbolic = True
+        elif arg in ("--force",):
+            force = True
+        elif arg in ("--no-dereference",):
+            no_dereference = True
+        elif arg in ("--verbose",):
+            verbose = True
         elif arg in ("--help", "-h"):
-            print("Usage: ln [-s] [-f] [-n] [-v] TARGET [LINK_NAME]"); return 0
+            print("Usage: ln [-s] [-f] [-n] [-v] TARGET [LINK_NAME]")
+            return 0
         elif arg == "--version":
-            print("{} {}".format(PROGRAM, VERSION)); return 0
-        elif arg.startswith("-") and arg != "-": return usage("ln: invalid option: {}".format(arg))
-        else: paths.append(arg)
+            print("{} {}".format(PROGRAM, VERSION))
+            return 0
+        elif arg.startswith("--"):
+            return usage("ln: invalid option: {}".format(arg))
+        elif arg.startswith("-") and arg != "-":
+            for option in arg[1:]:
+                if option == "s":
+                    symbolic = True
+                elif option == "f":
+                    force = True
+                elif option == "n":
+                    no_dereference = True
+                elif option == "v":
+                    verbose = True
+                else:
+                    return usage("ln: invalid option: -{}".format(option))
+        else:
+            paths.append(arg)
+
         index += 1
-    if not paths: return usage("ln: missing operand")
-    if len(paths) > 2: return usage("ln: too many operands")
-    source = paths[0]
-    target = paths[1] if len(paths) == 2 else os.path.basename(source.rstrip(os.sep))
-    if os.path.isdir(target) and (not os.path.islink(target) or not no_dereference):
-        target = os.path.join(target, os.path.basename(source.rstrip(os.sep)))
+
+    if not paths:
+        return usage("ln: missing operand")
+
+    if len(paths) < 2:
+        return usage("ln: missing destination operand")
+
+    if len(paths) > 2:
+        return usage("ln: too many operands")
+
+    source, target = paths
+
+    if os.path.isdir(target) and (
+        not os.path.islink(target) or not no_dereference
+    ):
+        target = os.path.join(
+            target,
+            os.path.basename(source.rstrip(os.sep))
+        )
+
     try:
         if os.path.lexists(target):
-            if not force: raise FileExistsError(target)
-            if os.path.isdir(target) and not os.path.islink(target): raise IsADirectoryError(target)
+            if not force:
+                raise FileExistsError(target)
+
+            if os.path.isdir(target) and not os.path.islink(target):
+                raise IsADirectoryError(target)
+
             os.unlink(target)
-        os.symlink(source, target) if symbolic else os.link(source, target)
-        if verbose: print("{} -> {}".format(target, source))
+
+        if symbolic:
+            os.symlink(source, target)
+        else:
+            os.link(source, target)
+
+        if verbose:
+            print("{} -> {}".format(target, source))
+
         return 0
+
     except OSError as exc:
-        error("ln: {}".format(exc)); return 1
+        error("ln: {}".format(exc))
+        return 1
+
 
 
 # link
