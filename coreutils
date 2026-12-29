@@ -1028,13 +1028,21 @@ def applet_groups(args):
                 gids.append(group_id)
 
         names = []
+
         for group_id in gids:
             try:
-                names.append(grp.getgrgid(group_id).gr_name)
+                group_name = grp.getgrgid(group_id).gr_name
             except KeyError:
-                names.append(str(group_id))
+                group_name = str(group_id)
 
-        print('{} {}'.format(username, ' '.join(names)))
+            # The username already represents its matching primary group.
+            if group_id == primary_gid and group_name == username:
+                continue
+
+            names.append(group_name)
+
+        output = [username] + names
+        print(' '.join(output))
         return 0
 
     except (KeyError, OSError) as exc:
