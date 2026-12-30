@@ -20,7 +20,7 @@ import signal
 import subprocess
 from collections import deque
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 PROGRAM = "pycoreutils"
 
 
@@ -3541,50 +3541,91 @@ def applet_comm(args):
 
 
 def applet_csplit(args):
-    prefix = "xx"; suffix_digits = 2; keep = False; quiet = False; patterns = []; files = []
+    prefix = "xx"; digits = 2; quiet = False; keep = False; files = []; patterns = []
     i = 0
     while i < len(args):
         a = args[i]
-        if a in ("-f", "--prefix"):
+        if a in ("-f", "--prefix", "-n", "--digits"):
             i += 1
-            if i >= len(args): return usage("csplit: missing prefix")
-            prefix = args[i]
-        elif a in ("-n", "--digits"):
-            i += 1
-            if i >= len(args): return usage("csplit: missing digit count")
-            suffix_digits = int(args[i])
-        elif a in ("-k", "--keep-files"): keep = True
+            if i >= len(args): return usage("csplit: missing option argument")
+            if a in ("-f", "--prefix"): prefix = args[i]
+            else:
+                try: digits = int(args[i])
+                except ValueError: return usage("csplit: invalid digit count")
         elif a in ("-s", "--quiet", "--silent"): quiet = True
-        elif a.startswith("/") or a.startswith("%/") or a == "%{*}" or re.fullmatch(r"[0-9]+", a): patterns.append(a)
+        elif a in ("-k", "--keep-files"): keep = True
         elif a.startswith("-"): return usage("csplit: invalid option: {}".format(a))
+        elif a.startswith("/") or a.startswith("%") or re.fullmatch(r"\d+", a) or a.startswith("{"):
+            patterns.append(a)
         else: files.append(a)
         i += 1
     if len(files) != 1 or not patterns: return usage("csplit: expected FILE and PATTERN...")
+    created = []
     try:
-        with open(files[0], encoding="utf-8", errors="surrogateescape") as f: data = f.readlines()
-        cuts = [0]
+        with open(files[0], encoding="utf-8", errors="surrogateescape") as f: lines = f.readlines()
+        cuts = [0]; pos = 0
         for pat in patterns:
-            if pat.startswith("%/") and pat.endswith("/"):
-                rx = re.compile(pat[2:-1]); start = cuts[-1]
-                found = next((n for n in range(start, len(data)) if rx.search(data[n])), None)
-                if found is None: continue
-            elif pat.startswith("/") and pat.endswith("/"):
-                rx = re.compile(pat[1:-1]); start = cuts[-1]
-                found = next((n for n in range(start, len(data)) if rx.search(data[n])), None)
-                if found is None: raise ValueError("pattern not found: {}".format(pat))
-                cuts.append(found)
-            elif pat == "%{*}": cuts.append(len(data))
-            else: cuts.append(int(pat))
-        cuts.append(len(data)); cuts = sorted(set(max(0, min(len(data), x)) for x in cuts))
-        total = 0
+            repeat = 1
+            m = re.fullmatch(r"\{(\d+|\*)\}", pat)
+            if m:
+                repeat = None if m.group(1) == "*" else int(m.group(1))
+                if repeat is None:
+                    # Repeat the preceding pattern until it no longer matches.
+                    if not cuts or len(patterns) < 2: continue
+                    base = patterns[patterns.index(pat)-1]
+                    while True:
+                        old = len(cuts)
+                        try: found_at = _csplit_find(base, lines, cuts, pos)
+                        except ValueError: break
+                        if len(cuts) == old: break
+                        pos = found_at + 1
+                    continue
+                if not cuts: continue
+                base = patterns[max(0, patterns.index(pat)-1)]
+                for _ in range(repeat):
+                    try: pos = _csplit_find(base, lines, cuts, pos) + 1
+                    except ValueError: break
+                continue
+            pos = _csplit_find(pat, lines, cuts, pos)
+        cuts.append(len(lines))
+        cuts = sorted(set(max(0, min(len(lines), x)) for x in cuts))
         for n, (a, b) in enumerate(zip(cuts, cuts[1:])):
-            name = prefix + str(n).zfill(suffix_digits)
-            chunk = data[a:b]
+            name = prefix + str(n).zfill(digits)
+            chunk = lines[a:b]
             with open(name, "w", encoding="utf-8", errors="surrogateescape") as f: f.writelines(chunk)
-            total += len(chunk)
-            if not quiet: print(len("".join(chunk).encode()), file=sys.stdout)
+            created.append(name)
+            if not quiet: print(len("".join(chunk).encode("utf-8", "surrogateescape")))
         return 0
-    except (OSError, ValueError, re.error) as exc: error("csplit: {}".format(exc)); return 1
+    except (OSError, ValueError, re.error, IndexError) as exc:
+        if not keep:
+            for name in created:
+                try: os.unlink(name)
+                except OSError: pass
+        error("csplit: {}".format(exc)); return 1
+
+
+def _csplit_find(pattern, lines, cuts, start):
+    if pattern.startswith("%") and pattern.endswith("%"):
+        regex = pattern[1:-1]; exclude = True
+    elif pattern.startswith("/"):
+        body = pattern[1:]
+        if "/" in body: body = body.rsplit("/", 1)[0]
+        regex = body; exclude = False
+    elif pattern.isdigit():
+        target = int(pattern)
+        if target < 0 or target > len(lines): raise ValueError("line number out of range")
+        cuts.append(target); return target
+    else: raise ValueError("invalid pattern: {}".format(pattern))
+    offset = 0
+    m = re.search(r"([+-]\d+)$", regex)
+    if m:
+        offset = int(m.group(1)); regex = regex[:m.start()]
+    rx = re.compile(regex)
+    found = next((n for n in range(start, len(lines)) if rx.search(lines[n])), None)
+    if found is None: raise ValueError("pattern not found: {}".format(pattern))
+    target = max(start, min(len(lines), found + offset))
+    if not exclude: cuts.append(target)
+    return target
 
 
 def applet_dd(args):
@@ -3620,11 +3661,49 @@ def applet_dd(args):
 
 
 def applet_dir(args):
-    return applet_ls(args)
+    paths = [a for a in args if not a.startswith("-")] or ["."]
+    if any(a.startswith("-") and a not in ("--") for a in args): return applet_ls(args)
+    status = 0
+    for path in paths:
+        try:
+            names = sorted(n for n in os.listdir(path) if not n.startswith("."))
+            if not names: continue
+            width = 80
+            cell = max(len(n) for n in names) + 2
+            cols = max(1, width // max(1, cell))
+            rows = (len(names) + cols - 1) // cols
+            col_widths = [max((len(names[r + c*rows]) for r in range(rows) if r+c*rows < len(names)), default=0) + 2 for c in range(cols)]
+            for r in range(rows):
+                out = ""
+                for c in range(cols):
+                    idx = r + c*rows
+                    if idx < len(names): out += names[idx].ljust(col_widths[c])
+                print(out.rstrip())
+        except OSError as exc: error("dir: {}: {}".format(path, exc)); status = 1
+    return status
 
 
 def applet_vdir(args):
-    return applet_ls(["-l"] + args)
+    paths = [a for a in args if not a.startswith("-")] or ["."]
+    status = 0
+    for path in paths:
+        try:
+            entries = sorted(os.scandir(path), key=lambda e: e.name) if os.path.isdir(path) else [None]
+            if os.path.isdir(path):
+                entries = [e for e in entries if not e.name.startswith(".")]
+                infos = [(e.name, e.stat(follow_symlinks=False)) for e in entries]
+            else: infos = [(path, os.lstat(path))]
+            blocks = sum((st.st_blocks for _, st in infos))
+            if os.path.isdir(path): print("total {}".format(blocks))
+            for name, st in infos:
+                try: user = pwd.getpwuid(st.st_uid).pw_name
+                except KeyError: user = str(st.st_uid)
+                try: group = grp.getgrgid(st.st_gid).gr_name
+                except KeyError: group = str(st.st_gid)
+                stamp = datetime.datetime.fromtimestamp(st.st_mtime).strftime("%b %d %H:%M")
+                print("{} {:3d} {:<8} {:<8} {:>8d} {} {}".format(stat.filemode(st.st_mode), st.st_nlink, user, group, st.st_size, stamp, name))
+        except OSError as exc: error("vdir: {}: {}".format(path, exc)); status = 1
+    return status
 
 
 def applet_dircolors(args):
@@ -3854,11 +3933,17 @@ def applet_join(args):
 
 def applet_kill(args):
     if args and args[0] in ("-l", "--list-signals"):
-        names = []
+        entries = []
         for n in range(1, getattr(signal, "NSIG", 65)):
-            try: names.append("{} ({})".format(n, signal.Signals(n).name[3:]))
-            except (ValueError, AttributeError): pass
-        for i in range(0, len(names), 8): print("  ".join(names[i:i+8]))
+            if n == 32 or n == 33: continue
+            if n == 34: name = "SIGRTMIN"
+            elif n > 34: name = "SIGRTMIN+{}".format(n - 34)
+            else:
+                try: name = signal.Signals(n).name
+                except ValueError: continue
+            entries.append("{:>2}) {:<9}".format(n, name))
+        for i in range(0, len(entries), 5):
+            print(" ".join("{:<13}".format(x) for x in entries[i:i+5]).rstrip())
         return 0
     sig = signal.SIGTERM; pids = []; i = 0
     while i < len(args):
@@ -4052,7 +4137,7 @@ def _utmp_records():
     class Utmp(ctypes.Structure):
         _fields_ = [("type", ctypes.c_short), ("pid", ctypes.c_int), ("line", ctypes.c_char * 32),
                     ("id", ctypes.c_char * 4), ("user", ctypes.c_char * 32), ("host", ctypes.c_char * 256),
-                    ("exit", ExitStatus), ("session", ctypes.c_long), ("tv", Timeval),
+                    ("exit", ExitStatus), ("session", ctypes.c_int32), ("tv", ctypes.c_int32 * 2),
                     ("addr", ctypes.c_int32 * 4), ("unused", ctypes.c_char * 20)]
     for path in ("/run/utmp", "/var/run/utmp"):
         try:
@@ -4063,7 +4148,7 @@ def _utmp_records():
                 row = Utmp.from_buffer_copy(raw[off:off+size])
                 if row.type == 7:
                     dec = lambda b: bytes(b).split(b"\0", 1)[0].decode(errors="replace")
-                    yield {"user": dec(row.user), "line": dec(row.line), "host": dec(row.host), "time": row.tv.sec}
+                    yield {"user": dec(row.user), "line": dec(row.line), "host": dec(row.host), "time": row.tv[0]}
             return
         except OSError: continue
 
@@ -4074,7 +4159,7 @@ def applet_who(args):
         return usage("who: unsupported operand")
     for r in _utmp_records():
         when = datetime.datetime.fromtimestamp(r["time"]).strftime("%Y-%m-%d %H:%M") if r["time"] else ""
-        print("{:<16} {:<12} {}".format(r["user"], r["line"], when))
+        print("{:<8} {:<12} {}".format(r["user"], r["line"], when))
     return 0
 
 def applet_users(args):
@@ -4090,44 +4175,63 @@ def applet_pinky(args):
         if args[0] in ("--help", "-h"): print("Usage: pinky [USER...]"); return 0
         if args[0] == "--version": print("{} {}".format(PROGRAM, VERSION)); return 0
     wanted = set(args); records = list(_utmp_records())
-    print("Login name      Name                 TTY      Idle    When             Where")
+    print("Login    Name                 TTY      Idle   When             Where")
     for r in records:
         user = r["user"]
         if wanted and user not in wanted: continue
         try: gecos = pwd.getpwnam(user).pw_gecos.split(",", 1)[0]
         except KeyError: gecos = ""
         when = datetime.datetime.fromtimestamp(r["time"]).strftime("%b %d %H:%M") if r["time"] else ""
-        print("{:<15} {:<20} {:<8} {:<7} {:<16} {}".format(user, gecos, r["line"], "?", when, r["host"]))
+        tty = r["line"]
+        idle = ""
+        try:
+            idle_secs = max(0, int(time.time() - os.stat("/dev/" + tty).st_atime))
+            idle = "" if idle_secs < 60 else ("{}:{:02d}".format(idle_secs // 3600, (idle_secs // 60) % 60) if idle_secs >= 3600 else "{}:{:02d}".format(idle_secs // 60, idle_secs % 60))
+        except OSError: pass
+        print("{:<8} {:<20} {:<8} {:<6} {:<16} {}".format(user, gecos, tty, idle, when, r["host"]))
     return 0
 
 def applet_pr(args):
-    width=page_len=66;columns=1;across=False;files=[];i=0
-    while i<len(args):
-        a=args[i]
-        if a in ("-w","--width","-l","--length"):
-            i+=1
-            if i>=len(args):return usage("pr: missing numeric argument")
-            if a in ("-w","--width"):width=int(args[i])
-            else:page_len=int(args[i])
-        elif a.startswith("-") and a[1:].isdigit():columns=int(a[1:])
-        elif a=="-a":across=True
-        elif a in ("--help","-h"):print("Usage: pr [-COLUMN] [-a] [-w WIDTH] [-l LENGTH] [FILE...]");return 0
-        elif a=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
-        elif a.startswith("-"):return usage("pr: unsupported option: {}".format(a))
-        else:files.append(a)
-        i+=1
-    if columns<1 or width<1:return usage("pr: invalid dimensions")
-    text=_text_input(files);lines=text.splitlines()
-    if columns==1:
-        for n,line in enumerate(lines):print(line[:width])
+    width = 72; page_len = 66; columns = 1; across = False; header = None; files = []; i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--header", "-w", "--width", "-l", "--length"):
+            i += 1
+            if i >= len(args): return usage("pr: missing option argument")
+            if a in ("-h", "--header"): header = args[i]
+            elif a in ("-w", "--width"): width = int(args[i])
+            else: page_len = int(args[i])
+        elif a.startswith("-") and a[1:].isdigit(): columns = int(a[1:])
+        elif a == "-a": across = True
+        elif a in ("--help",): print("Usage: pr [-COLUMN] [-a] [-h HEADER] [-w WIDTH] [-l LENGTH] [FILE...]"); return 0
+        elif a == "--version": print("{} {}".format(PROGRAM, VERSION)); return 0
+        elif a.startswith("-"): return usage("pr: unsupported option: {}".format(a))
+        else: files.append(a)
+        i += 1
+    if width < 1 or page_len < 1 or columns < 1: return usage("pr: invalid dimensions")
+    try: lines = _text_input(files).splitlines()
+    except OSError as exc: error("pr: {}".format(exc)); return 1
+    if not lines: return 0
+    now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
+    title = header if header is not None else (files[0] if files else "")
+    page_label = "Page 1"
+    middle_width = max(1, width - len(now) - len(page_label))
+    middle = title.center(middle_width)
+    header_line = now + middle + page_label
+    output = ["", "", header_line[:width].ljust(width), "", ""]
+    if columns == 1: output.extend(line[:width] for line in lines)
     else:
-        rows=(len(lines)+columns-1)//columns
+        colw = max(1, (width - 2 * (columns - 1)) // columns)
+        rows = (len(lines) + columns - 1) // columns
         for r in range(rows):
-            cells=[]
+            cells = []
             for c in range(columns):
-                idx=r*columns+c if across else c*rows+r
-                cells.append(lines[idx] if idx<len(lines) else "")
-            print("  ".join(x[:max(1,width//columns)].ljust(max(1,width//columns)) for x in cells).rstrip())
+                idx = r * columns + c if across else c * rows + r
+                cells.append(lines[idx][:colw] if idx < len(lines) else "")
+            output.append("  ".join(x.ljust(colw) for x in cells).rstrip())
+    if len(output) < page_len: output.extend([""] * (page_len - len(output)))
+    else: output = output[:page_len]
+    print("\n".join(output))
     return 0
 
 
