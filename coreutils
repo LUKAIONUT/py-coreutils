@@ -2831,6 +2831,7 @@ def applet_df(args):
 
 
 # du
+
 def applet_du(args):
     summarize = False
     all_files = False
@@ -2840,30 +2841,39 @@ def applet_du(args):
 
     while index < len(args):
         arg = args[index]
-        if arg in ("-s", "--summarize"):
+
+        if arg == "--":
+            paths.extend(args[index + 1:])
+            break
+        elif arg in ("--summarize",):
             summarize = True
-        elif arg in ("-a", "--all"):
+        elif arg in ("--all",):
             all_files = True
-        elif arg in ("-h", "--human-readable"):
+        elif arg in ("--human-readable",):
             human = True
-        elif arg in ("-k", "--kilobytes"):
+        elif arg == "--kilobytes":
             human = False
-        elif arg in ("--help",):
-            print("Usage: du [-s] [-a] [-h] [FILE...]")
-            return 0
-        elif arg == "--version":
-            print("{} {}".format(PROGRAM, VERSION))
-            return 0
-        elif arg.startswith("-") and arg != "-":
+        elif arg.startswith("--"):
             return usage("du: invalid option: {}".format(arg))
+        elif arg.startswith("-") and arg != "-":
+            for option in arg[1:]:
+                if option == "s":
+                    summarize = True
+                elif option == "a":
+                    all_files = True
+                elif option == "h":
+                    human = True
+                elif option == "k":
+                    human = False
+                else:
+                    return usage("du: invalid option: -{}".format(option))
         else:
             paths.append(arg)
+
         index += 1
 
     if not paths:
         paths = ["."]
-
-    status = 0
 
     def display(size, path):
         if human:
@@ -2872,10 +2882,9 @@ def applet_du(args):
             print("{}\t{}".format((size + 1023) // 1024, path))
 
     def measure(path):
-        total = 0
         try:
             info = os.lstat(path)
-            total += info.st_size
+            total = info.st_size
 
             if stat.S_ISDIR(info.st_mode):
                 for name in os.listdir(path):
@@ -2889,6 +2898,7 @@ def applet_du(args):
                 display(total, path)
 
             return total
+
         except OSError as exc:
             error("du: {}: {}".format(path, exc))
             return 0
@@ -2896,7 +2906,8 @@ def applet_du(args):
     for path in paths:
         measure(path)
 
-    return status
+    return 0
+
 
 
 # stat
