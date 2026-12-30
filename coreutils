@@ -3356,6 +3356,16 @@ APPLETS = {
     "uname": applet_uname,
     "uptime": applet_uptime,
     "whoami": applet_whoami,
+    "df": applet_df,
+    "du": applet_du,
+    "stat": applet_stat,
+    "sync": applet_sync,
+    "chroot": applet_chroot,
+    "env": applet_env,
+    "printenv": applet_printenv,
+    "nice": applet_nice,
+    "nohup": applet_nohup,
+    "timeout": applet_timeout
 }
 
 
