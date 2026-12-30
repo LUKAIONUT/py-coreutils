@@ -16,6 +16,8 @@ import datetime
 import unicodedata
 import base64
 import hashlib
+import signal
+import subprocess
 from collections import deque
 
 VERSION = "0.5.0"
@@ -2760,6 +2762,544 @@ def applet_numfmt(args):
     except (ValueError, InvalidOperation) as exc:
         print("numfmt: {}".format(exc), file=sys.stderr)
         return 2
+
+
+# ============================================================
+# Batch 4: System utilities
+# ============================================================
+
+# df
+def applet_df(args):
+    human = False
+    paths = []
+    index = 0
+
+    while index < len(args):
+        arg = args[index]
+        if arg in ("-h", "--human-readable"):
+            human = True
+        elif arg in ("-k", "--kilobytes"):
+            human = False
+        elif arg in ("-P", "--portability"):
+            pass
+        elif arg in ("--help", "-h"):
+            print("Usage: df [-h] [-k] [-P] [FILE...]")
+            return 0
+        elif arg == "--version":
+            print("{} {}".format(PROGRAM, VERSION))
+            return 0
+        elif arg.startswith("-"):
+            return usage("df: invalid option: {}".format(arg))
+        else:
+            paths.append(arg)
+        index += 1
+
+    if not paths:
+        paths = ["/"]
+
+    print("{:<20} {:>12} {:>12} {:>12} {:>6} {}".format(
+        "Filesystem", "1K-blocks", "Used", "Available", "Use%", "Mounted on"
+    ))
+
+    status = 0
+    for path in paths:
+        try:
+            st = os.statvfs(path)
+            total = st.f_blocks * st.f_frsize
+            free = st.f_bfree * st.f_frsize
+            available = st.f_bavail * st.f_frsize
+            used = total - free
+            percent = int((used * 100 / (used + available)) if used + available else 0)
+
+            def fmt(value):
+                return human_size(value) if human else str(value // 1024)
+
+            filesystem = os.stat(path).st_dev
+            print("{:<20} {:>12} {:>12} {:>12} {:>5}% {}".format(
+                "dev:{}".format(filesystem),
+                fmt(total),
+                fmt(used),
+                fmt(available),
+                percent,
+                os.path.abspath(path)
+            ))
+        except OSError as exc:
+            error("df: {}: {}".format(path, exc))
+            status = 1
+
+    return status
+
+
+# du
+def applet_du(args):
+    summarize = False
+    all_files = False
+    human = False
+    paths = []
+    index = 0
+
+    while index < len(args):
+        arg = args[index]
+        if arg in ("-s", "--summarize"):
+            summarize = True
+        elif arg in ("-a", "--all"):
+            all_files = True
+        elif arg in ("-h", "--human-readable"):
+            human = True
+        elif arg in ("-k", "--kilobytes"):
+            human = False
+        elif arg in ("--help",):
+            print("Usage: du [-s] [-a] [-h] [FILE...]")
+            return 0
+        elif arg == "--version":
+            print("{} {}".format(PROGRAM, VERSION))
+            return 0
+        elif arg.startswith("-") and arg != "-":
+            return usage("du: invalid option: {}".format(arg))
+        else:
+            paths.append(arg)
+        index += 1
+
+    if not paths:
+        paths = ["."]
+
+    status = 0
+
+    def display(size, path):
+        if human:
+            print("{}\t{}".format(human_size(size), path))
+        else:
+            print("{}\t{}".format((size + 1023) // 1024, path))
+
+    def measure(path):
+        total = 0
+        try:
+            info = os.lstat(path)
+            total += info.st_size
+
+            if stat.S_ISDIR(info.st_mode):
+                for name in os.listdir(path):
+                    child = os.path.join(path, name)
+                    total += measure(child)
+
+            if all_files and not stat.S_ISDIR(info.st_mode):
+                display(info.st_size, path)
+
+            if not summarize or path in paths:
+                display(total, path)
+
+            return total
+        except OSError as exc:
+            error("du: {}: {}".format(path, exc))
+            return 0
+
+    for path in paths:
+        measure(path)
+
+    return status
+
+
+# stat
+def applet_stat(args):
+    follow = False
+    format_string = None
+    paths = []
+    index = 0
+
+    while index < len(args):
+        arg = args[index]
+        if arg in ("-L", "--dereference"):
+            follow = True
+        elif arg in ("-c", "--format"):
+            index += 1
+            if index >= len(args):
+                return usage("stat: missing format argument")
+            format_string = args[index]
+        elif arg.startswith("--format="):
+            format_string = arg.split("=", 1)[1]
+        elif arg in ("--help", "-h"):
+            print("Usage: stat [-L] [-c FORMAT] FILE...")
+            return 0
+        elif arg == "--version":
+            print("{} {}".format(PROGRAM, VERSION))
+            return 0
+        elif arg.startswith("-"):
+            return usage("stat: invalid option: {}".format(arg))
+        else:
+            paths.append(arg)
+        index += 1
+
+    if not paths:
+        return usage("stat: missing operand")
+
+    status = 0
+
+    for path in paths:
+        try:
+            info = os.stat(path) if follow else os.lstat(path)
+
+            if format_string is not None:
+                values = {
+                    "%n": path,
+                    "%s": str(info.st_size),
+                    "%a": format(info.st_mode & 0o7777, "o"),
+                    "%A": stat.filemode(info.st_mode),
+                    "%u": str(info.st_uid),
+                    "%g": str(info.st_gid),
+                    "%i": str(info.st_ino),
+                    "%h": str(info.st_nlink),
+                    "%F": (
+                        "directory" if stat.S_ISDIR(info.st_mode)
+                        else "regular file" if stat.S_ISREG(info.st_mode)
+                        else "symbolic link" if stat.S_ISLNK(info.st_mode)
+                        else "special file"
+                    ),
+                    "%b": str(getattr(info, "st_blocks", 0)),
+                }
+
+                output = format_string
+                for key, value in values.items():
+                    output = output.replace(key, value)
+                print(output)
+            else:
+                print("  File: {}".format(path))
+                print("  Size: {}        Blocks: {}        IO Block: {}".format(
+                    info.st_size,
+                    getattr(info, "st_blocks", 0),
+                    info.st_blksize
+                ))
+                print("Device: {}        Inode: {}        Links: {}".format(
+                    info.st_dev, info.st_ino, info.st_nlink
+                ))
+                print("Access: ({:04o}) {}  Uid: {}  Gid: {}".format(
+                    info.st_mode & 0o7777,
+                    stat.filemode(info.st_mode),
+                    info.st_uid,
+                    info.st_gid
+                ))
+                print("Access: {}".format(datetime.datetime.fromtimestamp(
+                    info.st_atime
+                ).isoformat(sep=" ")))
+                print("Modify: {}".format(datetime.datetime.fromtimestamp(
+                    info.st_mtime
+                ).isoformat(sep=" ")))
+                print("Change: {}".format(datetime.datetime.fromtimestamp(
+                    info.st_ctime
+                ).isoformat(sep=" ")))
+
+        except OSError as exc:
+            error("stat: {}: {}".format(path, exc))
+            status = 1
+
+    return status
+
+
+# sync
+def applet_sync(args):
+    if "--help" in args or "-h" in args:
+        print("Usage: sync")
+        return 0
+
+    if "--version" in args:
+        print("{} {}".format(PROGRAM, VERSION))
+        return 0
+
+    try:
+        if hasattr(os, "sync"):
+            os.sync()
+        else:
+            return usage("sync: operation not supported")
+        return 0
+    except OSError as exc:
+        error("sync: {}".format(exc))
+        return 1
+
+
+# chroot
+def applet_chroot(args):
+    if "--help" in args or "-h" in args:
+        print("Usage: chroot NEWROOT [COMMAND [ARG...]...]")
+        return 0
+
+    if "--version" in args:
+        print("{} {}".format(PROGRAM, VERSION))
+        return 0
+
+    if not args:
+        return usage("chroot: missing operand")
+
+    root = args[0]
+    command = args[1:] if len(args) > 1 else ["/bin/sh"]
+
+    try:
+        os.chroot(root)
+        os.chdir("/")
+        os.execvp(command[0], command)
+    except FileNotFoundError:
+        error("chroot: command not found: {}".format(command[0]))
+        return 127
+    except PermissionError as exc:
+        error("chroot: {}".format(exc))
+        return 125
+    except OSError as exc:
+        error("chroot: {}".format(exc))
+        return 125
+
+
+# env
+def applet_env(args):
+    ignore = False
+    unset = []
+    index = 0
+
+    while index < len(args):
+        arg = args[index]
+
+        if arg in ("-i", "--ignore-environment"):
+            ignore = True
+            index += 1
+        elif arg in ("-u", "--unset"):
+            index += 1
+            if index >= len(args):
+                return usage("env: missing variable name")
+            unset.append(args[index])
+            index += 1
+        elif arg.startswith("--unset="):
+            unset.append(arg.split("=", 1)[1])
+            index += 1
+        elif arg in ("--help", "-h"):
+            print("Usage: env [-i] [-u NAME] [NAME=VALUE...] [COMMAND [ARG...]...]")
+            return 0
+        elif arg == "--version":
+            print("{} {}".format(PROGRAM, VERSION))
+            return 0
+        else:
+            break
+
+    environment = {} if ignore else dict(os.environ)
+
+    for name in unset:
+        environment.pop(name, None)
+
+    while index < len(args) and "=" in args[index] and not args[index].startswith("="):
+        name, value = args[index].split("=", 1)
+        environment[name] = value
+        index += 1
+
+    if index >= len(args):
+        for name in sorted(environment):
+            print("{}={}".format(name, environment[name]))
+        return 0
+
+    command = args[index:]
+
+    try:
+        os.execvpe(command[0], command, environment)
+    except FileNotFoundError:
+        error("env: {}: command not found".format(command[0]))
+        return 127
+    except OSError as exc:
+        error("env: {}".format(exc))
+        return 126
+
+
+# printenv
+def applet_printenv(args):
+    null = False
+    variables = []
+
+    for arg in args:
+        if arg in ("-0", "--null"):
+            null = True
+        elif arg in ("--help", "-h"):
+            print("Usage: printenv [-0] [VARIABLE...]")
+            return 0
+        elif arg == "--version":
+            print("{} {}".format(PROGRAM, VERSION))
+            return 0
+        elif arg.startswith("-"):
+            return usage("printenv: invalid option: {}".format(arg))
+        else:
+            variables.append(arg)
+
+    separator = "\0" if null else "\n"
+
+    if not variables:
+        for name in sorted(os.environ):
+            sys.stdout.write(name + "=" + os.environ[name] + separator)
+        return 0
+
+    status = 0
+    for name in variables:
+        if name in os.environ:
+            sys.stdout.write(os.environ[name] + separator)
+        else:
+            status = 1
+
+    return status
+
+
+# nice
+def applet_nice(args):
+    adjustment = 10
+    index = 0
+
+    if args and args[0] in ("--help", "-h"):
+        print("Usage: nice [-n ADJUSTMENT] COMMAND [ARG...]")
+        return 0
+
+    if args and args[0] == "--version":
+        print("{} {}".format(PROGRAM, VERSION))
+        return 0
+
+    if index < len(args) and args[index] == "-n":
+        index += 1
+        if index >= len(args):
+            return usage("nice: missing adjustment")
+        try:
+            adjustment = int(args[index])
+        except ValueError:
+            return usage("nice: invalid adjustment")
+        index += 1
+    elif index < len(args) and args[index].startswith("-") and args[index][1:].isdigit():
+        adjustment = int(args[index])
+        index += 1
+
+    if index >= len(args):
+        try:
+            print(os.getpriority(os.PRIO_PROCESS, 0))
+            return 0
+        except OSError as exc:
+            error("nice: {}".format(exc))
+            return 1
+
+    command = args[index:]
+
+    try:
+        os.nice(adjustment)
+        os.execvp(command[0], command)
+    except FileNotFoundError:
+        error("nice: {}: command not found".format(command[0]))
+        return 127
+    except PermissionError as exc:
+        error("nice: {}".format(exc))
+        return 126
+    except OSError as exc:
+        error("nice: {}".format(exc))
+        return 126
+
+
+# nohup
+def applet_nohup(args):
+    if not args:
+        return usage("nohup: missing operand")
+
+    if args[0] in ("--help", "-h"):
+        print("Usage: nohup COMMAND [ARG...]")
+        return 0
+
+    if args[0] == "--version":
+        print("{} {}".format(PROGRAM, VERSION))
+        return 0
+
+    command = args
+
+    try:
+        signal.signal(signal.SIGHUP, signal.SIG_IGN)
+
+        if sys.stdin.isatty():
+            fd = os.open(os.devnull, os.O_RDONLY)
+            os.dup2(fd, 0)
+            os.close(fd)
+
+        if sys.stdout.isatty():
+            output_path = "nohup.out"
+            try:
+                fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o666)
+            except OSError:
+                output_path = os.path.join(os.path.expanduser("~"), "nohup.out")
+                fd = os.open(output_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o666)
+
+            os.dup2(fd, 1)
+            os.close(fd)
+            print("nohup: ignoring input and appending output to '{}'".format(output_path),
+                  file=sys.stderr)
+
+        if sys.stderr.isatty():
+            os.dup2(1, 2)
+
+        os.execvp(command[0], command)
+
+    except FileNotFoundError:
+        error("nohup: {}: command not found".format(command[0]))
+        return 127
+    except OSError as exc:
+        error("nohup: {}".format(exc))
+        return 126
+
+
+# timeout
+def applet_timeout(args):
+    if len(args) < 2:
+        if args and args[0] in ("--help", "-h"):
+            print("Usage: timeout DURATION COMMAND [ARG...]")
+            return 0
+        if args and args[0] == "--version":
+            print("{} {}".format(PROGRAM, VERSION))
+            return 0
+        return usage("timeout: missing duration or command")
+
+    duration_text = args[0]
+    command = args[1:]
+
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([smhd]?)", duration_text)
+
+    if not match:
+        return usage("timeout: invalid duration: {}".format(duration_text))
+
+    duration = float(match.group(1))
+    unit = match.group(2)
+
+    multiplier = {
+        "s": 1,
+        "m": 60,
+        "h": 3600,
+        "d": 86400,
+        "": 1
+    }[unit]
+
+    duration *= multiplier
+
+    try:
+        process = subprocess.Popen(command, start_new_session=True)
+
+        try:
+            returncode = process.wait(timeout=duration)
+            return returncode if returncode >= 0 else 128 - returncode
+
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+            try:
+                process.wait(timeout=1)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait()
+
+            return 124
+
+    except FileNotFoundError:
+        error("timeout: {}: command not found".format(command[0]))
+        return 127
+    except OSError as exc:
+        error("timeout: {}".format(exc))
+        return 125
 
 
 APPLETS = {
