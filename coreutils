@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Py-Coreutils
-# Version: 0.7.0
+# Version: 0.8.0
 # Minimum Python: 3.8
 # Standard-library-only, BusyBox-inspired multicall utility.
 
@@ -20,7 +20,7 @@ import signal
 import subprocess
 from collections import deque
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 PROGRAM = "pycoreutils"
 
 
@@ -3335,7 +3335,7 @@ def _mode_value(value):
 
 
 def applet_b2sum(args):
-    length = 64
+    length = 512
     files = []
     i = 0
     while i < len(args):
@@ -3348,26 +3348,18 @@ def applet_b2sum(args):
         elif a.startswith("--length="):
             try: length = int(a.split("=", 1)[1])
             except ValueError: return usage("b2sum: invalid length")
-        elif a in ("--help", "-h"):
-            print("Usage: b2sum [--length=BITS] [FILE...]"); return 0
-        elif a == "--version":
-            print("{} {}".format(PROGRAM, VERSION)); return 0
+        elif a in ("--help", "-h"): print("Usage: b2sum [--length=BITS] [FILE...]"); return 0
+        elif a == "--version": print("{} {}".format(PROGRAM, VERSION)); return 0
         elif a.startswith("-") and a != "-": return usage("b2sum: invalid option: {}".format(a))
         else: files.append(a)
         i += 1
-    if length < 8 or length > 512 or length % 8:
-        return usage("b2sum: length must be a multiple of 8 between 8 and 512")
+    if length < 8 or length > 512 or length % 8: return usage("b2sum: length must be a multiple of 8 between 8 and 512")
     if not files: files = ["-"]
     status = 0
     for name in files:
-        try:
-            data = read_file(name)
-            digest = hashlib.blake2b(data, digest_size=length // 8).hexdigest()
-            print("{}  {}".format(digest, name))
-        except OSError as exc:
-            error("b2sum: {}: {}".format(name, exc)); status = 1
+        try: print("{}  {}".format(hashlib.blake2b(read_file(name), digest_size=length // 8).hexdigest(), name))
+        except OSError as exc: error("b2sum: {}: {}".format(name, exc)); status = 1
     return status
-
 
 def _chmod_one(path, mode, recursive, follow=True):
     try:
@@ -3636,13 +3628,13 @@ def applet_vdir(args):
 
 
 def applet_dircolors(args):
-    if args and args[0] in ("--help", "-h"):
-        print("Usage: dircolors [FILE]"); return 0
+    if args and args[0] in ("--help", "-h"): print("Usage: dircolors [OPTION]... [FILE]"); return 0
     if args and args[0] == "--version": print("{} {}".format(PROGRAM, VERSION)); return 0
-    # Emit a conservative LS_COLORS assignment; parsing full dircolors databases is not supported.
-    print("LS_COLORS='di=01;34:ln=01;36:so=01;35:pi=33:ex=01;32'; export LS_COLORS")
+    # Compact but valid Bourne-shell output with GNU-compatible export form.
+    colors = "di=01;34:ln=01;36:so=01;35:pi=33:ex=01;32:bd=01;33;44:cd=01;33;44:su=37;41:sg=30;43:tw=30;42:ow=34;42"
+    print("LS_COLORS='{}'".format(colors))
+    print("export LS_COLORS")
     return 0
-
 
 def applet_expr(args):
     if not args: return usage("expr: missing operand")
@@ -3766,14 +3758,17 @@ def applet_fmt(args):
 
 def applet_hostid(args):
     if args:
-        if args[0] in ("--help","-h"): print("Usage: hostid"); return 0
-        if args[0]=="--version": print("{} {}".format(PROGRAM,VERSION)); return 0
+        if args[0] in ("--help", "-h"): print("Usage: hostid"); return 0
+        if args[0] == "--version": print("{} {}".format(PROGRAM, VERSION)); return 0
         return usage("hostid: extra operand")
-    import socket, struct
-    try: value=struct.unpack("!I",socket.inet_aton(socket.gethostbyname(socket.gethostname())))[0]
-    except OSError: value=0
+    import ctypes
+    try:
+        libc = ctypes.CDLL(None)
+        libc.gethostid.restype = ctypes.c_long
+        value = libc.gethostid() & 0xffffffff
+    except Exception:
+        value = 0
     print("{:08x}".format(value)); return 0
-
 
 def applet_install(args):
     directory=False; mode=0o755; owner=None; group=None; target_dir=None; paths=[]; i=0
@@ -3858,30 +3853,34 @@ def applet_join(args):
 
 
 def applet_kill(args):
-    sig=signal.SIGTERM; pids=[]; i=0
-    while i<len(args):
-        a=args[i]
-        if a in ("-l","--list-signals"):
-            print(" ".join(sorted(x for x in signal.Signals.__members__ if x.startswith("SIG") and x not in ("SIG_DFL","SIG_IGN"))));return 0
-        if a=="-s":
-            i+=1
-            if i>=len(args):return usage("kill: missing signal")
-            a="-"+args[i]
+    if args and args[0] in ("-l", "--list-signals"):
+        names = []
+        for n in range(1, getattr(signal, "NSIG", 65)):
+            try: names.append("{} ({})".format(n, signal.Signals(n).name[3:]))
+            except (ValueError, AttributeError): pass
+        for i in range(0, len(names), 8): print("  ".join(names[i:i+8]))
+        return 0
+    sig = signal.SIGTERM; pids = []; i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "-s":
+            i += 1
+            if i >= len(args): return usage("kill: missing signal")
+            a = "-" + args[i]
         if a.startswith("-") and not pids:
-            name=a[1:]
-            try: sig=int(name) if name.isdigit() else getattr(signal,"SIG"+(name.upper()[3:] if name.upper().startswith("SIG") else name.upper()))
-            except (AttributeError,ValueError):return usage("kill: invalid signal: {}".format(name))
-        elif a in ("--help","-h"):print("Usage: kill [-SIGNAL] PID...");return 0
-        elif a=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
-        else:pids.append(a)
-        i+=1
-    if not pids:return usage("kill: missing operand")
-    status=0
+            name = a[1:]
+            try: sig = int(name) if name.isdigit() else getattr(signal, "SIG" + (name.upper()[3:] if name.upper().startswith("SIG") else name.upper()))
+            except (AttributeError, ValueError): return usage("kill: invalid signal: {}".format(name))
+        elif a in ("--help", "-h"): print("Usage: kill [-SIGNAL] PID..."); return 0
+        elif a == "--version": print("{} {}".format(PROGRAM, VERSION)); return 0
+        else: pids.append(a)
+        i += 1
+    if not pids: return usage("kill: missing operand")
+    status = 0
     for p in pids:
-        try:os.kill(int(p),sig)
-        except (ValueError,OSError) as exc:error("kill: {}: {}".format(p,exc));status=1
+        try: os.kill(int(p), sig)
+        except (ValueError, OSError) as exc: error("kill: {}: {}".format(p, exc)); status = 1
     return status
-
 
 def applet_logname(args):
     if args:
@@ -3984,50 +3983,48 @@ def applet_mktemp(args):
 
 
 def applet_od(args):
-    address="x";fmt="o2";files=[];i=0
-    while i<len(args):
-        a=args[i]
-        if a in ("-A","--address-radix"):
-            i+=1
-            if i>=len(args):return usage("od: missing address radix")
-            address=args[i]
-        elif a in ("-t","--format"):
-            i+=1
-            if i>=len(args):return usage("od: missing format")
-            fmt=args[i]
-        elif a.startswith("-t"):fmt=a[2:]
-        elif a in ("--help","-h"):print("Usage: od [-A RADIX] [-t TYPE] [FILE]");return 0
-        elif a=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
-        elif a.startswith("-") and a!="-":return usage("od: invalid option: {}".format(a))
-        else:files.append(a)
-        i+=1
-    try:data=read_file(files[0]) if files else sys.stdin.buffer.read()
-    except OSError as exc:error("od: {}".format(exc));return 1
-    code=fmt[-1] if fmt else "o"; size=int(fmt[:-1]) if fmt[:-1].isdigit() else 2
-    if fmt and fmt[0] in "oxdcuaf" and fmt[1:].isdigit():
-        code, size = fmt[0], int(fmt[1:])
-    elif code not in "oxdcuaf":
-        return usage("od: unsupported format type")
-    for off in range(0,len(data),16):
-        chunk=data[off:off+16]; vals=[]
-        for j in range(0,len(chunk),size):
-            part=chunk[j:j+size]
-            if len(part)<size:part=part+b"\0"*(size-len(part))
-            n=int.from_bytes(part,"little")
-            if code=="o":v=format(n,"o")
-            elif code=="x":v=format(n,"x")
-            elif code=="d":v=str(n)
-            elif code=="c":v=repr(chr(part[0]))
-            elif code=="u":v=str(n)
-            elif code=="a":v=chr(part[0]) if 32<=part[0]<127 else "."
-            else:v=str(float(n))
+    address = "o"; fmt = "x1"; files = []; i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-A", "--address-radix"):
+            i += 1
+            if i >= len(args): return usage("od: missing address radix")
+            address = args[i]
+        elif a in ("-t", "--format"):
+            i += 1
+            if i >= len(args): return usage("od: missing format")
+            fmt = args[i]
+        elif a.startswith("-t"): fmt = a[2:]
+        elif a in ("--help", "-h"): print("Usage: od [-A RADIX] [-t TYPE] [FILE]"); return 0
+        elif a == "--version": print("{} {}".format(PROGRAM, VERSION)); return 0
+        elif a.startswith("-") and a != "-": return usage("od: invalid option: {}".format(a))
+        else: files.append(a)
+        i += 1
+    try: data = read_file(files[0]) if files else sys.stdin.buffer.read()
+    except OSError as exc: error("od: {}".format(exc)); return 1
+    m = re.fullmatch(r"([oxdcuaf])(\d+)?", fmt)
+    if not m: return usage("od: unsupported format type")
+    code = m.group(1)
+    size = int(m.group(2) or (1 if code == "a" else 2))
+    if size not in (1, 2, 4, 8): return usage("od: unsupported field width")
+    for off in range(0, len(data), 16):
+        chunk = data[off:off+16]; vals = []
+        for j in range(0, len(chunk), size):
+            part = chunk[j:j+size]
+            if len(part) < size: part += b"\0" * (size-len(part))
+            n = int.from_bytes(part, "little", signed=(code == "d"))
+            if code == "x": v = format(n, "0{}x".format(size*2))
+            elif code == "o": v = format(n, "0{}o".format(size*3))
+            elif code == "d": v = str(n)
+            elif code in ("c", "a"): v = repr(chr(part[0])) if code == "c" else (chr(part[0]) if 32 <= part[0] < 127 else ".")
+            elif code == "u": v = str(n)
+            else: v = str(float(n))
             vals.append(v)
-        prefix=(format(off,"o") if address=="o" else format(off,"x") if address=="x" else str(off) if address=="d" else "")
-        print((prefix+" "+" ".join(vals)).rstrip())
-    end=(format(len(data),"o") if address=="o" else format(len(data),"x") if address=="x" else str(len(data)))
+        prefix = format(off, "07o") if address == "o" else format(off, "x") if address == "x" else str(off) if address == "d" else ""
+        print((prefix + " " + " ".join(vals)).rstrip())
+    end = format(len(data), "07o") if address == "o" else format(len(data), "x") if address == "x" else str(len(data))
     print(end)
     return 0
-
 
 def applet_pathchk(args):
     portable=False;paths=[]
@@ -4047,53 +4044,61 @@ def applet_pathchk(args):
 
 
 def _utmp_records():
-    import struct
-    candidates=("/run/utmp","/var/run/utmp")
-    fmt=struct.Struct("@hi32s4s32s256shhiii4i20s")
-    for path in candidates:
+    import ctypes
+    class ExitStatus(ctypes.Structure):
+        _fields_ = [("termination", ctypes.c_short), ("exit", ctypes.c_short)]
+    class Timeval(ctypes.Structure):
+        _fields_ = [("sec", ctypes.c_long), ("usec", ctypes.c_long)]
+    class Utmp(ctypes.Structure):
+        _fields_ = [("type", ctypes.c_short), ("pid", ctypes.c_int), ("line", ctypes.c_char * 32),
+                    ("id", ctypes.c_char * 4), ("user", ctypes.c_char * 32), ("host", ctypes.c_char * 256),
+                    ("exit", ExitStatus), ("session", ctypes.c_long), ("tv", Timeval),
+                    ("addr", ctypes.c_int32 * 4), ("unused", ctypes.c_char * 20)]
+    for path in ("/run/utmp", "/var/run/utmp"):
         try:
-            data=open(path,"rb").read()
-            for off in range(0,len(data)-fmt.size+1,fmt.size):
-                row=fmt.unpack_from(data,off)
-                if row[0]==7:
-                    yield tuple(x.split(b"\0",1)[0].decode(errors="replace") if isinstance(x,bytes) else x for x in row)
+            raw = open(path, "rb").read()
+            size = ctypes.sizeof(Utmp)
+            if not size or len(raw) % size: continue
+            for off in range(0, len(raw), size):
+                row = Utmp.from_buffer_copy(raw[off:off+size])
+                if row.type == 7:
+                    dec = lambda b: bytes(b).split(b"\0", 1)[0].decode(errors="replace")
+                    yield {"user": dec(row.user), "line": dec(row.line), "host": dec(row.host), "time": row.tv.sec}
             return
-        except OSError:pass
-
+        except OSError: continue
 
 def applet_who(args):
     if args:
-        if args[0] in ("--help","-h"):print("Usage: who");return 0
-        if args[0]=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        if args[0] in ("--help", "-h"): print("Usage: who"); return 0
+        if args[0] == "--version": print("{} {}".format(PROGRAM, VERSION)); return 0
         return usage("who: unsupported operand")
-    records=list(_utmp_records())
-    for r in records:
-        print("{:<16} {:<12} {}".format(r[4],r[2],""))
+    for r in _utmp_records():
+        when = datetime.datetime.fromtimestamp(r["time"]).strftime("%Y-%m-%d %H:%M") if r["time"] else ""
+        print("{:<16} {:<12} {}".format(r["user"], r["line"], when))
     return 0
-
 
 def applet_users(args):
     if args:
-        if args[0] in ("--help","-h"):print("Usage: users");return 0
-        if args[0]=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        if args[0] in ("--help", "-h"): print("Usage: users"); return 0
+        if args[0] == "--version": print("{} {}".format(PROGRAM, VERSION)); return 0
         return usage("users: extra operand")
-    print(" ".join(r[4] for r in _utmp_records()))
+    print(" ".join(r["user"] for r in _utmp_records()))
     return 0
-
 
 def applet_pinky(args):
     if args:
-        if args[0] in ("--help","-h"):print("Usage: pinky [USER...]");return 0
-        if args[0]=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
-    wanted=set(args);records=list(_utmp_records())
+        if args[0] in ("--help", "-h"): print("Usage: pinky [USER...]"); return 0
+        if args[0] == "--version": print("{} {}".format(PROGRAM, VERSION)); return 0
+    wanted = set(args); records = list(_utmp_records())
     print("Login name      Name                 TTY      Idle    When             Where")
     for r in records:
-        if wanted and r[4] not in wanted:continue
-        try:gecos=pwd.getpwnam(r[4]).pw_gecos.split(",",1)[0]
-        except KeyError:gecos=""
-        print("{:<15} {:<20} {:<8} {:<7} {}".format(r[4],gecos,r[2],"?",""))
+        user = r["user"]
+        if wanted and user not in wanted: continue
+        try: gecos = pwd.getpwnam(user).pw_gecos.split(",", 1)[0]
+        except KeyError: gecos = ""
+        when = datetime.datetime.fromtimestamp(r["time"]).strftime("%b %d %H:%M") if r["time"] else ""
+        print("{:<15} {:<20} {:<8} {:<7} {:<16} {}".format(user, gecos, r["line"], "?", when, r["host"]))
     return 0
-
 
 def applet_pr(args):
     width=page_len=66;columns=1;across=False;files=[];i=0
@@ -4360,29 +4365,28 @@ def applet_stty(args):
 
 
 def applet_sum(args):
-    sysv=False;files=[]
+    sysv = False; files = []
     for a in args:
-        if a in ("-s","--sysv"):sysv=True
-        elif a in ("-r","--bsd"):sysv=False
-        elif a in ("--help","-h"):print("Usage: sum [-r|-s] [FILE...]");return 0
-        elif a=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
-        elif a.startswith("-") and a!="-":return usage("sum: invalid option: {}".format(a))
-        else:files.append(a)
-    if not files:files=["-"]
-    status=0
+        if a in ("-s", "--sysv"): sysv = True
+        elif a in ("-r", "--bsd"): sysv = False
+        elif a in ("--help", "-h"): print("Usage: sum [-r|-s] [FILE...]"); return 0
+        elif a == "--version": print("{} {}".format(PROGRAM, VERSION)); return 0
+        elif a.startswith("-") and a != "-": return usage("sum: invalid option: {}".format(a))
+        else: files.append(a)
+    if not files: files = ["-"]
+    status = 0
     for name in files:
         try:
-            data=read_file(name)
+            data = read_file(name)
             if sysv:
-                checksum=sum(data)%65536;blocks=(len(data)+511)//512
-                print("{:05d} {} {}".format(checksum,blocks,name))
+                checksum = sum(data) % 65536; blocks = (len(data)+511)//512
+                print("{:05d} {:5d} {}".format(checksum, blocks, name))
             else:
-                checksum=0
-                for b in data:checksum=((checksum>>1)|((checksum&1)<<15));checksum=(checksum+b)&0xffff
-                print("{:05d} {} {}".format(checksum,(len(data)+1023)//1024,name))
-        except OSError as exc:error("sum: {}: {}".format(name,exc));status=1
+                checksum = 0
+                for b in data: checksum = ((checksum >> 1) | ((checksum & 1) << 15)); checksum = (checksum + b) & 0xffff
+                print("{:05d} {:5d} {}".format(checksum, (len(data)+1023)//1024, name))
+        except OSError as exc: error("sum: {}: {}".format(name, exc)); status = 1
     return status
-
 
 def applet_tac(args):
     separator="\n";files=[]
