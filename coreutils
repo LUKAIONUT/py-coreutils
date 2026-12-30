@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Py-Coreutils
-# Version: 0.6.0
+# Version: 0.7.0
 # Minimum Python: 3.8
 # Standard-library-only, BusyBox-inspired multicall utility.
 
@@ -20,7 +20,7 @@ import signal
 import subprocess
 from collections import deque
 
-VERSION = "0.6.0"
+VERSION = "0.7.0"
 PROGRAM = "pycoreutils"
 
 
@@ -3313,7 +3313,1234 @@ def applet_timeout(args):
         return 125
 
 
+# ============================================================
+# Batch 5/6: Remaining GNU Coreutils applets
+# ============================================================
+
+def _option_help(name, text):
+    if "--help" in text or "-h" in text:
+        print("Usage: " + name)
+        return True
+    if "--version" in text:
+        print("{} {}".format(PROGRAM, VERSION))
+        return True
+    return False
+
+
+def _mode_value(value):
+    try:
+        return int(value, 8)
+    except ValueError:
+        raise ValueError("invalid mode: {}".format(value))
+
+
+def applet_b2sum(args):
+    length = 64
+    files = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("--length", "-l"):
+            i += 1
+            if i >= len(args): return usage("b2sum: missing length")
+            try: length = int(args[i])
+            except ValueError: return usage("b2sum: invalid length")
+        elif a.startswith("--length="):
+            try: length = int(a.split("=", 1)[1])
+            except ValueError: return usage("b2sum: invalid length")
+        elif a in ("--help", "-h"):
+            print("Usage: b2sum [--length=BITS] [FILE...]"); return 0
+        elif a == "--version":
+            print("{} {}".format(PROGRAM, VERSION)); return 0
+        elif a.startswith("-") and a != "-": return usage("b2sum: invalid option: {}".format(a))
+        else: files.append(a)
+        i += 1
+    if length < 8 or length > 512 or length % 8:
+        return usage("b2sum: length must be a multiple of 8 between 8 and 512")
+    if not files: files = ["-"]
+    status = 0
+    for name in files:
+        try:
+            data = read_file(name)
+            digest = hashlib.blake2b(data, digest_size=length // 8).hexdigest()
+            print("{}  {}".format(digest, name))
+        except OSError as exc:
+            error("b2sum: {}: {}".format(name, exc)); status = 1
+    return status
+
+
+def _chmod_one(path, mode, recursive, follow=True):
+    try:
+        os.chmod(path, mode, follow_symlinks=follow)
+        if recursive and os.path.isdir(path) and not os.path.islink(path):
+            for root, dirs, files in os.walk(path, followlinks=False):
+                for name in dirs + files:
+                    child = os.path.join(root, name)
+                    try: os.chmod(child, mode, follow_symlinks=False)
+                    except OSError as exc: error("chmod: {}: {}".format(child, exc))
+        return 0
+    except OSError as exc:
+        error("chmod: {}: {}".format(path, exc)); return 1
+
+
+def applet_chmod(args):
+    recursive = dereference = False
+    operands = []
+    for a in args:
+        if a in ("-R", "--recursive"): recursive = True
+        elif a in ("-h", "--no-dereference"): dereference = True
+        elif a in ("--help",): print("Usage: chmod [-R] MODE FILE..."); return 0
+        elif a == "--version": print("{} {}".format(PROGRAM, VERSION)); return 0
+        elif a == "--": operands.extend(args[args.index(a)+1:]); break
+        elif a.startswith("-") and not operands: return usage("chmod: invalid option: {}".format(a))
+        else: operands.append(a)
+    if len(operands) < 2: return usage("chmod: missing operand")
+    mode_text, paths = operands[0], operands[1:]
+    status = 0
+    for path in paths:
+        try:
+            current = os.stat(path, follow_symlinks=not dereference).st_mode
+            try: mode = int(mode_text, 8)
+            except ValueError:
+                mode = current & 0o7777
+                # Support common symbolic forms such as u+x, go-w, a=rw.
+                for clause in mode_text.split(","):
+                    m = re.fullmatch(r"([ugoa]*)([+=-])([rwxXst]*)", clause)
+                    if not m: raise ValueError("unsupported symbolic mode")
+                    who, op, perms = m.groups(); who = who or "a"
+                    bits = 0
+                    for ch in perms:
+                        if ch == "r": bits |= 4
+                        elif ch == "w": bits |= 2
+                        elif ch == "x": bits |= 1
+                        elif ch == "X" and (current & 0o111 or stat.S_ISDIR(current)): bits |= 1
+                        elif ch == "s": bits |= 4 if "u" in who else 2
+                        elif ch == "t": bits |= 1
+                    mask = 0
+                    for user, shift in (("u", 6), ("g", 3), ("o", 0)):
+                        if user in who or "a" in who: mask |= 7 << shift
+                    if op == "=": mode = (mode & ~mask) | sum(bits << sh for user, sh in (("u",6),("g",3),("o",0)) if user in who or "a" in who)
+                    elif op == "+": mode |= sum(bits << sh for user, sh in (("u",6),("g",3),("o",0)) if user in who or "a" in who)
+                    else: mode &= ~sum(bits << sh for user, sh in (("u",6),("g",3),("o",0)) if user in who or "a" in who)
+            status |= _chmod_one(path, mode, recursive, not dereference)
+        except (OSError, ValueError) as exc:
+            error("chmod: {}: {}".format(path, exc)); status = 1
+    return status
+
+
+def _resolve_id(value, group=False):
+    try: return int(value)
+    except ValueError:
+        try: return (grp.getgrnam(value).gr_gid if group else pwd.getpwnam(value).pw_uid)
+        except KeyError: raise ValueError("unknown {}: {}".format("group" if group else "user", value))
+
+
+def _change_owner(path, uid, gid, recursive, follow):
+    status = 0
+    try:
+        os.chown(path, -1 if uid is None else uid, -1 if gid is None else gid, follow_symlinks=follow)
+        if recursive and os.path.isdir(path) and (follow or not os.path.islink(path)):
+            for root, dirs, files in os.walk(path, followlinks=False):
+                for name in dirs + files:
+                    try: os.chown(os.path.join(root, name), -1 if uid is None else uid,
+                                  -1 if gid is None else gid, follow_symlinks=False)
+                    except OSError as exc: error("chown: {}: {}".format(name, exc)); status = 1
+    except OSError as exc:
+        error("chown: {}: {}".format(path, exc)); status = 1
+    return status
+
+
+def applet_chown(args):
+    recursive = nofollow = False; operands = []
+    for a in args:
+        if a in ("-R", "--recursive"): recursive = True
+        elif a in ("-h", "--no-dereference"): nofollow = True
+        elif a == "--help": print("Usage: chown [-R] OWNER[:GROUP] FILE..."); return 0
+        elif a == "--version": print("{} {}".format(PROGRAM, VERSION)); return 0
+        elif a.startswith("-") and not operands: return usage("chown: invalid option: {}".format(a))
+        else: operands.append(a)
+    if len(operands) < 2: return usage("chown: missing operand")
+    spec, paths = operands[0], operands[1:]
+    owner, sep, group = spec.partition(":")
+    try:
+        uid = _resolve_id(owner) if owner else None
+        gid = _resolve_id(group, True) if sep and group else None
+    except ValueError as exc: return usage("chown: {}".format(exc))
+    status = 0
+    for path in paths: status |= _change_owner(path, uid, gid, recursive, not nofollow)
+    return status
+
+
+def applet_chgrp(args):
+    recursive = False; operands = []
+    for a in args:
+        if a in ("-R", "--recursive"): recursive = True
+        elif a == "--help": print("Usage: chgrp [-R] GROUP FILE..."); return 0
+        elif a == "--version": print("{} {}".format(PROGRAM, VERSION)); return 0
+        elif a.startswith("-") and not operands: return usage("chgrp: invalid option: {}".format(a))
+        else: operands.append(a)
+    if len(operands) < 2: return usage("chgrp: missing operand")
+    try: gid = _resolve_id(operands[0], True)
+    except ValueError as exc: return usage("chgrp: {}".format(exc))
+    status = 0
+    for path in operands[1:]: status |= _change_owner(path, None, gid, recursive, True)
+    return status
+
+
+def applet_chcon(args):
+    recursive = False; context = None; paths = []; i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-R", "--recursive"): recursive = True
+        elif a in ("-h", "--no-dereference"): pass
+        elif a in ("-t", "--type", "-u", "--user", "-r", "--role", "-l", "--range"):
+            i += 1
+            if i >= len(args): return usage("chcon: missing context component")
+        elif a in ("--help",): print("Usage: chcon [-R] CONTEXT FILE..."); return 0
+        elif a == "--version": print("{} {}".format(PROGRAM, VERSION)); return 0
+        elif a.startswith("-"): return usage("chcon: invalid option: {}".format(a))
+        elif context is None: context = a
+        else: paths.append(a)
+        i += 1
+    if context is None or not paths: return usage("chcon: missing operand")
+    status = 0
+    for path in paths:
+        targets = [path]
+        if recursive and os.path.isdir(path):
+            for root, dirs, files in os.walk(path): targets.extend(os.path.join(root, x) for x in dirs + files)
+        for target in targets:
+            try: os.setxattr(target, "security.selinux", context.encode())
+            except (AttributeError, OSError) as exc:
+                error("chcon: {}: {}".format(target, exc)); status = 1
+    return status
+
+
+def applet_comm(args):
+    suppress = set(); files = []
+    for a in args:
+        if a in ("-1", "-2", "-3"): suppress.add(int(a[1:]))
+        elif a == "--help": print("Usage: comm [-123] FILE1 FILE2"); return 0
+        elif a == "--version": print("{} {}".format(PROGRAM, VERSION)); return 0
+        elif a.startswith("-") and a != "-":
+            for c in a[1:]:
+                if c in "123": suppress.add(int(c))
+                else: return usage("comm: invalid option: {}".format(a))
+        else: files.append(a)
+    if len(files) != 2: return usage("comm: expected two input files")
+    try:
+        def lines(p): return (sys.stdin if p == "-" else open(p, encoding="utf-8", errors="surrogateescape")).read().splitlines()
+        left, right = lines(files[0]), lines(files[1]); i = j = 0
+        while i < len(left) and j < len(right):
+            if left[i] == right[j]:
+                if 3 not in suppress: print("\t" * (2 - int(1 in suppress) - int(2 in suppress)) + left[i])
+                i += 1; j += 1
+            elif left[i] < right[j]:
+                if 1 not in suppress: print(left[i])
+                i += 1
+            else:
+                if 2 not in suppress: print(("" if 1 in suppress else "\t") + right[j])
+                j += 1
+        for x in left[i:]:
+            if 1 not in suppress: print(x)
+        for x in right[j:]:
+            if 2 not in suppress: print(("" if 1 in suppress else "\t") + x)
+        return 0
+    except OSError as exc: error("comm: {}".format(exc)); return 1
+
+
+def applet_csplit(args):
+    prefix = "xx"; suffix_digits = 2; keep = False; quiet = False; patterns = []; files = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-f", "--prefix"):
+            i += 1
+            if i >= len(args): return usage("csplit: missing prefix")
+            prefix = args[i]
+        elif a in ("-n", "--digits"):
+            i += 1
+            if i >= len(args): return usage("csplit: missing digit count")
+            suffix_digits = int(args[i])
+        elif a in ("-k", "--keep-files"): keep = True
+        elif a in ("-s", "--quiet", "--silent"): quiet = True
+        elif a.startswith("/") or a.startswith("%/") or a == "%{*}" or re.fullmatch(r"[0-9]+", a): patterns.append(a)
+        elif a.startswith("-"): return usage("csplit: invalid option: {}".format(a))
+        else: files.append(a)
+        i += 1
+    if len(files) != 1 or not patterns: return usage("csplit: expected FILE and PATTERN...")
+    try:
+        with open(files[0], encoding="utf-8", errors="surrogateescape") as f: data = f.readlines()
+        cuts = [0]
+        for pat in patterns:
+            if pat.startswith("%/") and pat.endswith("/"):
+                rx = re.compile(pat[2:-1]); start = cuts[-1]
+                found = next((n for n in range(start, len(data)) if rx.search(data[n])), None)
+                if found is None: continue
+            elif pat.startswith("/") and pat.endswith("/"):
+                rx = re.compile(pat[1:-1]); start = cuts[-1]
+                found = next((n for n in range(start, len(data)) if rx.search(data[n])), None)
+                if found is None: raise ValueError("pattern not found: {}".format(pat))
+                cuts.append(found)
+            elif pat == "%{*}": cuts.append(len(data))
+            else: cuts.append(int(pat))
+        cuts.append(len(data)); cuts = sorted(set(max(0, min(len(data), x)) for x in cuts))
+        total = 0
+        for n, (a, b) in enumerate(zip(cuts, cuts[1:])):
+            name = prefix + str(n).zfill(suffix_digits)
+            chunk = data[a:b]
+            with open(name, "w", encoding="utf-8", errors="surrogateescape") as f: f.writelines(chunk)
+            total += len(chunk)
+            if not quiet: print(len("".join(chunk).encode()), file=sys.stdout)
+        return 0
+    except (OSError, ValueError, re.error) as exc: error("csplit: {}".format(exc)); return 1
+
+
+def applet_dd(args):
+    if args and args[0] in ("--help", "-h"):
+        print("Usage: dd [if=FILE] [of=FILE] [bs=BYTES] [count=N] [skip=N] [seek=N]"); return 0
+    if args and args[0] == "--version":
+        print("{} {}".format(PROGRAM, VERSION)); return 0
+    opts = {}
+    for a in args:
+        if "=" not in a: return usage("dd: operands must be name=value")
+        k, v = a.split("=", 1); opts[k] = v
+    if "--help" in args: print("Usage: dd [if=FILE] [of=FILE] [bs=BYTES] [count=N] [skip=N] [seek=N]"); return 0
+    try:
+        bs = int(opts.get("bs", opts.get("ibs", "512"))); count = int(opts["count"]) if "count" in opts else None
+        skip = int(opts.get("skip", "0")); seek = int(opts.get("seek", "0"))
+        if bs <= 0 or min(skip, seek) < 0: raise ValueError("invalid block size or offset")
+        src = open(opts["if"], "rb") if "if" in opts else sys.stdin.buffer
+        dst = open(opts["of"], "r+b" if "notrunc" in opts.get("conv", "") else "wb") if "of" in opts else sys.stdout.buffer
+        if skip: src.seek(skip * bs)
+        if seek: dst.seek(seek * bs)
+        copied = 0; blocks = 0
+        while count is None or blocks < count:
+            chunk = src.read(bs)
+            if not chunk: break
+            if "sync" in opts.get("conv", "").split(",") and len(chunk) < bs: chunk += b"\0" * (bs-len(chunk))
+            dst.write(chunk); copied += len(chunk); blocks += 1
+        dst.flush()
+        if "of" in opts: dst.close()
+        if "if" in opts: src.close()
+        print("{} bytes copied".format(copied), file=sys.stderr)
+        return 0
+    except (OSError, ValueError) as exc: error("dd: {}".format(exc)); return 1
+
+
+def applet_dir(args):
+    return applet_ls(args)
+
+
+def applet_vdir(args):
+    return applet_ls(["-l"] + args)
+
+
+def applet_dircolors(args):
+    if args and args[0] in ("--help", "-h"):
+        print("Usage: dircolors [FILE]"); return 0
+    if args and args[0] == "--version": print("{} {}".format(PROGRAM, VERSION)); return 0
+    # Emit a conservative LS_COLORS assignment; parsing full dircolors databases is not supported.
+    print("LS_COLORS='di=01;34:ln=01;36:so=01;35:pi=33:ex=01;32'; export LS_COLORS")
+    return 0
+
+
+def applet_expr(args):
+    if not args: return usage("expr: missing operand")
+    if args[0] in ("--help", "-h"): print("Usage: expr EXPRESSION"); return 0
+    if args[0] == "--version": print("{} {}".format(PROGRAM, VERSION)); return 0
+    # Recursive-descent evaluator for common GNU expr operators.
+    tokens = list(args); pos = [0]
+    def atom():
+        if pos[0] >= len(tokens): raise ValueError("syntax error")
+        t = tokens[pos[0]]; pos[0] += 1
+        if t == "(":
+            v = parse_or()
+            if pos[0] >= len(tokens) or tokens[pos[0]] != ")": raise ValueError("missing )")
+            pos[0] += 1; return v
+        if t in ("length", "match", "index", "substr"):
+            name = t; vals = []
+            while pos[0] < len(tokens) and tokens[pos[0]] != ")" and tokens[pos[0]] not in ("+", "-", "*", "/", "%", "=", "!=", "<", ">", "<=", ">=", "|", "&"):
+                vals.append(atom())
+                if name == "length" and vals: break
+                if name == "match" and len(vals) == 2: break
+                if name == "index" and len(vals) == 2: break
+                if name == "substr" and len(vals) == 3: break
+            if name == "length": return str(len(str(vals[0])))
+            if name == "match":
+                m = re.search(str(vals[1]), str(vals[0])); return str(m.end() if m else 0)
+            if name == "index":
+                found = next((str(vals[0]).find(c)+1 for c in str(vals[1]) if c in str(vals[0])), 0); return str(found)
+            return str(vals[0])[max(0,int(vals[1])-1):max(0,int(vals[1])-1)+int(vals[2])]
+        return t
+    def number(x):
+        try: return int(x)
+        except (ValueError, TypeError): return None
+    def binary(a, op, b):
+        x, y = number(a), number(b)
+        if op in ("+", "-", "*", "/", "%"):
+            if x is None or y is None: raise ValueError("non-integer argument")
+            if op == "+": return str(x+y)
+            if op == "-": return str(x-y)
+            if op == "*": return str(x*y)
+            if y == 0: raise ValueError("division by zero")
+            return str(x//y if op == "/" else x%y)
+        if op in ("=", "!=", "<", ">", "<=", ">="):
+            left, right = (x,y) if x is not None and y is not None else (str(a),str(b))
+            return "1" if {"=":left==right,"!=":left!=right,"<":left<right,">":left>right,"<=":left<=right,">=":left>=right}[op] else "0"
+        if op == "|": return str(a if a not in ("", "0") else b)
+        if op == "&": return str(a if a not in ("", "0") and b not in ("", "0") else "0")
+    def parse_mul():
+        v=atom()
+        while pos[0]<len(tokens) and tokens[pos[0]] in ("*","/","%"): op=tokens[pos[0]];pos[0]+=1;v=binary(v,op,atom())
+        return v
+    def parse_add():
+        v=parse_mul()
+        while pos[0]<len(tokens) and tokens[pos[0]] in ("+","-"): op=tokens[pos[0]];pos[0]+=1;v=binary(v,op,parse_mul())
+        return v
+    def parse_cmp():
+        v=parse_add()
+        while pos[0]<len(tokens) and tokens[pos[0]] in ("=","!=","<",">","<=",">="): op=tokens[pos[0]];pos[0]+=1;v=binary(v,op,parse_add())
+        return v
+    def parse_and():
+        v=parse_cmp()
+        while pos[0]<len(tokens) and tokens[pos[0]]=="&": pos[0]+=1;v=binary(v,"&",parse_cmp())
+        return v
+    def parse_or():
+        v=parse_and()
+        while pos[0]<len(tokens) and tokens[pos[0]]=="|": pos[0]+=1;v=binary(v,"|",parse_and())
+        return v
+    try:
+        result=parse_or()
+        if pos[0] != len(tokens): raise ValueError("syntax error")
+        print(result); return 1 if result in ("", "0") else 0
+    except (ValueError, IndexError, re.error) as exc: error("expr: {}".format(exc)); return 2
+
+
+def applet_factor(args):
+    if args and args[0] in ("--help", "-h"): print("Usage: factor [NUMBER...]"); return 0
+    if args and args[0] == "--version": print("{} {}".format(PROGRAM, VERSION)); return 0
+    values = args or sys.stdin.read().split(); status = 0
+    for value in values:
+        try:
+            n = int(value); original = n
+            if n == 0: factors = [0]
+            else:
+                factors=[]
+                if n < 0: factors.append(-1); n=-n
+                d=2
+                while d*d <= n:
+                    while n % d == 0: factors.append(d); n//=d
+                    d = 3 if d == 2 else d+2
+                if n > 1: factors.append(n)
+            print("{}: {}".format(original, " ".join(map(str,factors))))
+        except ValueError: error("factor: {}: not a valid positive integer".format(value)); status=1
+    return status
+
+
+def applet_fmt(args):
+    width=75; files=[]; i=0
+    while i<len(args):
+        a=args[i]
+        if a in ("-w", "--width"):
+            i+=1
+            if i>=len(args): return usage("fmt: missing width")
+            width=int(args[i])
+        elif a.startswith("-") and a[1:].isdigit(): width=int(a[1:])
+        elif a in ("--help", "-h"): print("Usage: fmt [-w WIDTH] [FILE...]"); return 0
+        elif a == "--version": print("{} {}".format(PROGRAM,VERSION)); return 0
+        elif a.startswith("-") and a!="-": return usage("fmt: invalid option: {}".format(a))
+        else: files.append(a)
+        i+=1
+    if width<1: return usage("fmt: width must be positive")
+    text=_text_input(files)
+    paragraphs=re.split(r"\n\s*\n", text.strip()) if text.strip() else []
+    for n,p in enumerate(paragraphs):
+        words=p.split(); line=""
+        for word in words:
+            if line and len(line)+1+len(word)>width: print(line); line=word
+            else: line=(line+" "+word).strip()
+        if line: print(line)
+        if n<len(paragraphs)-1: print()
+    return 0
+
+
+def applet_hostid(args):
+    if args:
+        if args[0] in ("--help","-h"): print("Usage: hostid"); return 0
+        if args[0]=="--version": print("{} {}".format(PROGRAM,VERSION)); return 0
+        return usage("hostid: extra operand")
+    import socket, struct
+    try: value=struct.unpack("!I",socket.inet_aton(socket.gethostbyname(socket.gethostname())))[0]
+    except OSError: value=0
+    print("{:08x}".format(value)); return 0
+
+
+def applet_install(args):
+    directory=False; mode=0o755; owner=None; group=None; target_dir=None; paths=[]; i=0
+    while i<len(args):
+        a=args[i]
+        if a in ("-d", "--directory"): directory=True
+        elif a in ("-m", "--mode", "-o", "--owner", "-g", "--group", "-t", "--target-directory"):
+            opt=a; i+=1
+            if i>=len(args): return usage("install: missing argument for {}".format(opt))
+            v=args[i]
+            if opt in ("-m","--mode"):
+                try: mode=_mode_value(v)
+                except ValueError as exc: return usage("install: {}".format(exc))
+            elif opt in ("-o","--owner"):
+                try: owner=_resolve_id(v)
+                except ValueError as exc: return usage("install: {}".format(exc))
+            elif opt in ("-g","--group"):
+                try: group=_resolve_id(v,True)
+                except ValueError as exc: return usage("install: {}".format(exc))
+            else: target_dir=v
+        elif a.startswith("--mode="):
+            try: mode=_mode_value(a.split("=",1)[1])
+            except ValueError as exc: return usage("install: {}".format(exc))
+        elif a in ("--help","-h"): print("Usage: install [-D] [-d] [-m MODE] SOURCE... DEST"); return 0
+        elif a=="--version": print("{} {}".format(PROGRAM,VERSION)); return 0
+        elif a.startswith("-"): return usage("install: invalid option: {}".format(a))
+        else: paths.append(a)
+        i+=1
+    if directory:
+        dirs=paths or ([target_dir] if target_dir else [])
+        if not dirs: return usage("install: missing directory")
+        status=0
+        for p in dirs:
+            try: os.makedirs(p,mode=mode,exist_ok=True)
+            except OSError as exc: error("install: {}: {}".format(p,exc));status=1
+        return status
+    if target_dir: paths.append(target_dir)
+    if len(paths)<2: return usage("install: missing destination")
+    dest=paths[-1]; sources=paths[:-1]; status=0
+    for src in sources:
+        target=os.path.join(dest,os.path.basename(src)) if os.path.isdir(dest) else dest
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(target)),exist_ok=True)
+            shutil.copyfile(src,target); os.chmod(target,mode)
+            if owner is not None or group is not None: os.chown(target,-1 if owner is None else owner,-1 if group is None else group)
+        except OSError as exc: error("install: {}: {}".format(src,exc));status=1
+    return status
+
+
+def applet_join(args):
+    delim=" "; files=[]; fields=(1,1); i=0
+    while i<len(args):
+        a=args[i]
+        if a in ("-t", "--field-separator"):
+            i+=1
+            if i>=len(args): return usage("join: missing separator")
+            delim=args[i]
+        elif a.startswith("-t") and len(a)>2: delim=a[2:]
+        elif a in ("-1","-2"):
+            which=int(a[1:])-1;i+=1
+            if i>=len(args): return usage("join: missing field")
+            fields=list(fields);fields[which]=int(args[i]);fields=tuple(fields)
+        elif a in ("--help","-h"): print("Usage: join [-t CHAR] [-1 FIELD] [-2 FIELD] FILE1 FILE2");return 0
+        elif a=="--version": print("{} {}".format(PROGRAM,VERSION));return 0
+        elif a.startswith("-"): return usage("join: invalid option: {}".format(a))
+        else: files.append(a)
+        i+=1
+    if len(files)!=2:return usage("join: expected two input files")
+    try:
+        def getlines(path): return (sys.stdin if path=="-" else open(path,encoding="utf-8",errors="surrogateescape")).read().splitlines()
+        left=getlines(files[0]);right=getlines(files[1]); index={}
+        for line in right:
+            cols=line.split(delim); key=cols[fields[1]-1] if len(cols)>=fields[1] else ""
+            index.setdefault(key,[]).append((cols,line))
+        for line in left:
+            cols=line.split(delim); key=cols[fields[0]-1] if len(cols)>=fields[0] else ""
+            for rcols,rline in index.get(key,[]):
+                rest=[x for n,x in enumerate(cols) if n!=fields[0]-1]+[x for n,x in enumerate(rcols) if n!=fields[1]-1]
+                print(delim.join([key]+rest))
+        return 0
+    except OSError as exc:error("join: {}".format(exc));return 1
+
+
+def applet_kill(args):
+    sig=signal.SIGTERM; pids=[]; i=0
+    while i<len(args):
+        a=args[i]
+        if a in ("-l","--list-signals"):
+            print(" ".join(sorted(x for x in signal.Signals.__members__ if x.startswith("SIG") and x not in ("SIG_DFL","SIG_IGN"))));return 0
+        if a=="-s":
+            i+=1
+            if i>=len(args):return usage("kill: missing signal")
+            a="-"+args[i]
+        if a.startswith("-") and not pids:
+            name=a[1:]
+            try: sig=int(name) if name.isdigit() else getattr(signal,"SIG"+(name.upper()[3:] if name.upper().startswith("SIG") else name.upper()))
+            except (AttributeError,ValueError):return usage("kill: invalid signal: {}".format(name))
+        elif a in ("--help","-h"):print("Usage: kill [-SIGNAL] PID...");return 0
+        elif a=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        else:pids.append(a)
+        i+=1
+    if not pids:return usage("kill: missing operand")
+    status=0
+    for p in pids:
+        try:os.kill(int(p),sig)
+        except (ValueError,OSError) as exc:error("kill: {}: {}".format(p,exc));status=1
+    return status
+
+
+def applet_logname(args):
+    if args:
+        if args[0] in ("--help","-h"):print("Usage: logname");return 0
+        if args[0]=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        return usage("logname: extra operand")
+    try: print(os.getlogin());return 0
+    except OSError:
+        name=os.environ.get("LOGNAME")
+        if name:print(name);return 0
+        error("logname: no login name");return 1
+
+
+def applet_mkfifo(args):
+    mode=0o666;paths=[];i=0
+    while i<len(args):
+        a=args[i]
+        if a in ("-m","--mode"):
+            i+=1
+            if i>=len(args):return usage("mkfifo: missing mode")
+            try:mode=_mode_value(args[i])
+            except ValueError as exc:return usage("mkfifo: {}".format(exc))
+        elif a.startswith("--mode="):
+            try:mode=_mode_value(a.split("=",1)[1])
+            except ValueError as exc:return usage("mkfifo: {}".format(exc))
+        elif a in ("--help","-h"):print("Usage: mkfifo [-m MODE] NAME...");return 0
+        elif a=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        elif a.startswith("-"):return usage("mkfifo: invalid option: {}".format(a))
+        else:paths.append(a)
+        i+=1
+    if not paths:return usage("mkfifo: missing operand")
+    status=0
+    for p in paths:
+        try:os.mkfifo(p,mode)
+        except OSError as exc:error("mkfifo: {}: {}".format(p,exc));status=1
+    return status
+
+
+def applet_mknod(args):
+    mode=0o666;paths=[];i=0
+    while i<len(args):
+        a=args[i]
+        if a in ("-m","--mode"):
+            i+=1
+            if i>=len(args):return usage("mknod: missing mode")
+            try:mode=_mode_value(args[i])
+            except ValueError as exc:return usage("mknod: {}".format(exc))
+        elif a.startswith("--mode="):
+            try:mode=_mode_value(a.split("=",1)[1])
+            except ValueError as exc:return usage("mknod: {}".format(exc))
+        elif a in ("--help","-h"):print("Usage: mknod [-m MODE] NAME TYPE [MAJOR MINOR]");return 0
+        elif a=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        elif a.startswith("-"):return usage("mknod: invalid option: {}".format(a))
+        else:paths.append(a)
+        i+=1
+    if len(paths) not in (2,4):return usage("mknod: invalid operand count")
+    try:
+        name,kind=paths[:2]
+        if kind=="p":os.mkfifo(name,mode)
+        elif kind in ("b","c","u") and len(paths)==4:
+            import os as _os
+            node=stat.S_IFBLK if kind=="b" else stat.S_IFCHR
+            os.mknod(name,node|mode,os.makedev(int(paths[2]),int(paths[3])))
+        else:return usage("mknod: invalid type or missing device numbers")
+        return 0
+    except (OSError,ValueError) as exc:error("mknod: {}".format(exc));return 1
+
+
+def applet_mktemp(args):
+    directory=False;tmpdir=None;quiet=False;template=None;i=0
+    while i<len(args):
+        a=args[i]
+        if a in ("-d","--directory"):directory=True
+        elif a in ("-q","--quiet"):quiet=True
+        elif a in ("-p","--tmpdir"):
+            i+=1
+            if i>=len(args):return usage("mktemp: missing directory")
+            tmpdir=args[i]
+        elif a.startswith("--tmpdir="):tmpdir=a.split("=",1)[1]
+        elif a in ("--help","-h"):print("Usage: mktemp [-d] [-q] [-p DIR] [TEMPLATE]");return 0
+        elif a=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        elif a.startswith("-"):return usage("mktemp: invalid option: {}".format(a))
+        else:template=a
+        i+=1
+    import tempfile
+    template=template or "tmp.XXXXXXXXXX"
+    if template.count("X")<3:return usage("mktemp: template must contain at least 3 X's")
+    try:
+        parent=tmpdir or os.path.dirname(template) or None
+        prefix=os.path.basename(template).split("X",1)[0]
+        suffix=os.path.basename(template).rsplit("X",1)[-1]
+        if directory:
+            path=tempfile.mkdtemp(prefix=prefix, suffix=suffix, dir=parent)
+        else:
+            fd,path=tempfile.mkstemp(prefix=prefix,suffix=suffix,dir=parent);os.close(fd)
+        print(path);return 0
+    except OSError as exc:
+        if not quiet:error("mktemp: {}".format(exc))
+        return 1
+
+
+def applet_od(args):
+    address="x";fmt="o2";files=[];i=0
+    while i<len(args):
+        a=args[i]
+        if a in ("-A","--address-radix"):
+            i+=1
+            if i>=len(args):return usage("od: missing address radix")
+            address=args[i]
+        elif a in ("-t","--format"):
+            i+=1
+            if i>=len(args):return usage("od: missing format")
+            fmt=args[i]
+        elif a.startswith("-t"):fmt=a[2:]
+        elif a in ("--help","-h"):print("Usage: od [-A RADIX] [-t TYPE] [FILE]");return 0
+        elif a=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        elif a.startswith("-") and a!="-":return usage("od: invalid option: {}".format(a))
+        else:files.append(a)
+        i+=1
+    try:data=read_file(files[0]) if files else sys.stdin.buffer.read()
+    except OSError as exc:error("od: {}".format(exc));return 1
+    code=fmt[-1] if fmt else "o"; size=int(fmt[:-1]) if fmt[:-1].isdigit() else 2
+    if fmt and fmt[0] in "oxdcuaf" and fmt[1:].isdigit():
+        code, size = fmt[0], int(fmt[1:])
+    elif code not in "oxdcuaf":
+        return usage("od: unsupported format type")
+    for off in range(0,len(data),16):
+        chunk=data[off:off+16]; vals=[]
+        for j in range(0,len(chunk),size):
+            part=chunk[j:j+size]
+            if len(part)<size:part=part+b"\0"*(size-len(part))
+            n=int.from_bytes(part,"little")
+            if code=="o":v=format(n,"o")
+            elif code=="x":v=format(n,"x")
+            elif code=="d":v=str(n)
+            elif code=="c":v=repr(chr(part[0]))
+            elif code=="u":v=str(n)
+            elif code=="a":v=chr(part[0]) if 32<=part[0]<127 else "."
+            else:v=str(float(n))
+            vals.append(v)
+        prefix=(format(off,"o") if address=="o" else format(off,"x") if address=="x" else str(off) if address=="d" else "")
+        print((prefix+" "+" ".join(vals)).rstrip())
+    end=(format(len(data),"o") if address=="o" else format(len(data),"x") if address=="x" else str(len(data)))
+    print(end)
+    return 0
+
+
+def applet_pathchk(args):
+    portable=False;paths=[]
+    for a in args:
+        if a in ("-p","--portability"):portable=True
+        elif a == "--": paths.extend(args[args.index(a)+1:]); break
+        elif a in ("--help","-h"):print("Usage: pathchk [-p] NAME...");return 0
+        elif a=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        elif a.startswith("-"):return usage("pathchk: invalid option: {}".format(a))
+        else:paths.append(a)
+    if not paths:return usage("pathchk: missing operand")
+    status=0
+    for p in paths:
+        if not p or len(os.path.basename(p))>255 or len(os.fsencode(p))>4096 or (portable and re.search(r"[^A-Za-z0-9._/-]",p)):
+            error("pathchk: {}: invalid or too long path name".format(p));status=1
+    return status
+
+
+def _utmp_records():
+    import struct
+    candidates=("/run/utmp","/var/run/utmp")
+    fmt=struct.Struct("@hi32s4s32s256shhiii4i20s")
+    for path in candidates:
+        try:
+            data=open(path,"rb").read()
+            for off in range(0,len(data)-fmt.size+1,fmt.size):
+                row=fmt.unpack_from(data,off)
+                if row[0]==7:
+                    yield tuple(x.split(b"\0",1)[0].decode(errors="replace") if isinstance(x,bytes) else x for x in row)
+            return
+        except OSError:pass
+
+
+def applet_who(args):
+    if args:
+        if args[0] in ("--help","-h"):print("Usage: who");return 0
+        if args[0]=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        return usage("who: unsupported operand")
+    records=list(_utmp_records())
+    for r in records:
+        print("{:<16} {:<12} {}".format(r[4],r[2],""))
+    return 0
+
+
+def applet_users(args):
+    if args:
+        if args[0] in ("--help","-h"):print("Usage: users");return 0
+        if args[0]=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        return usage("users: extra operand")
+    print(" ".join(r[4] for r in _utmp_records()))
+    return 0
+
+
+def applet_pinky(args):
+    if args:
+        if args[0] in ("--help","-h"):print("Usage: pinky [USER...]");return 0
+        if args[0]=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+    wanted=set(args);records=list(_utmp_records())
+    print("Login name      Name                 TTY      Idle    When             Where")
+    for r in records:
+        if wanted and r[4] not in wanted:continue
+        try:gecos=pwd.getpwnam(r[4]).pw_gecos.split(",",1)[0]
+        except KeyError:gecos=""
+        print("{:<15} {:<20} {:<8} {:<7} {}".format(r[4],gecos,r[2],"?",""))
+    return 0
+
+
+def applet_pr(args):
+    width=page_len=66;columns=1;across=False;files=[];i=0
+    while i<len(args):
+        a=args[i]
+        if a in ("-w","--width","-l","--length"):
+            i+=1
+            if i>=len(args):return usage("pr: missing numeric argument")
+            if a in ("-w","--width"):width=int(args[i])
+            else:page_len=int(args[i])
+        elif a.startswith("-") and a[1:].isdigit():columns=int(a[1:])
+        elif a=="-a":across=True
+        elif a in ("--help","-h"):print("Usage: pr [-COLUMN] [-a] [-w WIDTH] [-l LENGTH] [FILE...]");return 0
+        elif a=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        elif a.startswith("-"):return usage("pr: unsupported option: {}".format(a))
+        else:files.append(a)
+        i+=1
+    if columns<1 or width<1:return usage("pr: invalid dimensions")
+    text=_text_input(files);lines=text.splitlines()
+    if columns==1:
+        for n,line in enumerate(lines):print(line[:width])
+    else:
+        rows=(len(lines)+columns-1)//columns
+        for r in range(rows):
+            cells=[]
+            for c in range(columns):
+                idx=r*columns+c if across else c*rows+r
+                cells.append(lines[idx] if idx<len(lines) else "")
+            print("  ".join(x[:max(1,width//columns)].ljust(max(1,width//columns)) for x in cells).rstrip())
+    return 0
+
+
+def applet_ptx(args):
+    files=[a for a in args if not a.startswith("-")]
+    if "--help" in args or "-h" in args:print("Usage: ptx [FILE]");return 0
+    if "--version" in args:print("{} {}".format(PROGRAM,VERSION));return 0
+    text=_text_input(files)
+    words=re.findall(r"[\w'-]+",text,flags=re.UNICODE); seen=[]
+    for i,w in enumerate(words):
+        if w.lower() in ("a","an","and","or","the","of","to","in"):continue
+        left=" ".join(words[max(0,i-3):i]);right=" ".join(words[i+1:i+4])
+        seen.append((w,left,right))
+    for w,left,right in sorted(seen,key=lambda x:x[0].lower()):print("{:<20} {} {}".format(w,left,right))
+    return 0
+
+
+def applet_runcon(args):
+    if args and args[0] in ("--help","-h"):print("Usage: runcon CONTEXT COMMAND [ARG...]");return 0
+    if args and args[0]=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+    return usage("runcon: SELinux execution contexts are unavailable in this standard-library-only build")
+
+
+def applet_seq(args):
+    sep="\n";term="";fmt=None;values=[];i=0
+    while i<len(args):
+        a=args[i]
+        if a in ("-s","--separator","-f","--format"):
+            i+=1
+            if i>=len(args):return usage("seq: missing option argument")
+            if a in ("-s","--separator"):sep=args[i]
+            else:fmt=args[i]
+        elif a.startswith("--separator="):sep=a.split("=",1)[1]
+        elif a.startswith("--format="):fmt=a.split("=",1)[1]
+        elif a in ("--help","-h"):print("Usage: seq [OPTION]... LAST | FIRST LAST | FIRST INCREMENT LAST");return 0
+        elif a=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        else:values.append(a)
+        i+=1
+    try:
+        nums=[float(x) for x in values]
+        if len(nums)==1:start,step,end=1.0,1.0,nums[0]
+        elif len(nums)==2:start,step,end=nums[0],1.0,nums[1]
+        elif len(nums)==3:start,step,end=nums
+        else:return usage("seq: expected 1 to 3 numbers")
+        if step==0:return usage("seq: zero increment")
+        out=[];x=start;limit=0
+        while (x<=end+1e-12 if step>0 else x>=end-1e-12) and limit<1000000:
+            out.append(fmt % x if fmt else (str(int(x)) if x.is_integer() else str(x)))
+            x+=step;limit+=1
+        sys.stdout.write(sep.join(out)+"\n");return 0
+    except ValueError:return usage("seq: invalid number")
+
+
+def applet_sha512sum(args):
+    files=[a for a in args if not a.startswith("-")]
+    if "--help" in args or "-h" in args:print("Usage: sha512sum [FILE...]");return 0
+    if "--version" in args:print("{} {}".format(PROGRAM,VERSION));return 0
+    if not files:files=["-"]
+    status=0
+    for name in files:
+        try:print("{}  {}".format(hashlib.sha512(read_file(name)).hexdigest(),name))
+        except OSError as exc:error("sha512sum: {}: {}".format(name,exc));status=1
+    return status
+
+
+def applet_shred(args):
+    remove=False;iterations=3;files=[];i=0
+    while i<len(args):
+        a=args[i]
+        if a in ("-u","--remove"):remove=True
+        elif a in ("-n","--iterations"):
+            i+=1
+            if i>=len(args):return usage("shred: missing iteration count")
+            iterations=int(args[i])
+        elif a in ("-z","--zero"):iterations+=1
+        elif a in ("--help","-h"):print("Usage: shred [-n N] [-u] FILE...");return 0
+        elif a=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        elif a.startswith("-"):return usage("shred: invalid option: {}".format(a))
+        else:files.append(a)
+        i+=1
+    if not files:return usage("shred: missing operand")
+    status=0
+    for path in files:
+        try:
+            size=os.path.getsize(path)
+            with open(path,"r+b",buffering=0) as f:
+                for _ in range(max(0,iterations)):
+                    f.seek(0);remaining=size
+                    while remaining:
+                        chunk=os.urandom(min(65536,remaining));f.write(chunk);remaining-=len(chunk)
+                    f.flush();os.fsync(f.fileno())
+            if remove:os.unlink(path)
+        except OSError as exc:error("shred: {}: {}".format(path,exc));status=1
+    return status
+
+
+def applet_shuf(args):
+    count=None;head=None;echo=False;repeat=False;files=[];i=0
+    while i<len(args):
+        a=args[i]
+        if a in ("-n","--head-count"):
+            i+=1
+            if i>=len(args):return usage("shuf: missing count")
+            head=int(args[i])
+        elif a in ("-e","--echo"):echo=True
+        elif a in ("-i","--input-range"):
+            i+=1
+            if i>=len(args):return usage("shuf: missing input range")
+            m=re.fullmatch(r"(-?\d+)-(-?\d+)",args[i])
+            if not m:return usage("shuf: invalid input range")
+            lo,hi=map(int,m.groups());files=["__RANGE__"]+[str(x) for x in range(lo,hi+1)]
+        elif a in ("-r","--repeat"):repeat=True
+        elif a in ("--help","-h"):print("Usage: shuf [OPTION]... [FILE]");return 0
+        elif a=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        elif a.startswith("-"):return usage("shuf: invalid option: {}".format(a))
+        else:files.append(a)
+        i+=1
+    import random
+    if echo:lines=files
+    elif files and files[0]=="__RANGE__":lines=files[1:]
+    else:lines=_text_input(files).splitlines()
+    if repeat:
+        if not lines and head:return usage("shuf: cannot repeat empty input")
+        for _ in range(head if head is not None else len(lines)):
+            if lines:print(random.choice(lines))
+    else:
+        random.shuffle(lines)
+        for line in lines[:head] if head is not None else lines:print(line)
+    return 0
+
+
+def applet_sleep(args):
+    if args and args[0] in ("--help","-h"):print("Usage: sleep NUMBER[SUFFIX]...");return 0
+    if args and args[0]=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+    if not args:return usage("sleep: missing operand")
+    units={"s":1,"m":60,"h":3600,"d":86400}
+    try:
+        total=0.0
+        for a in args:
+            m=re.fullmatch(r"(\d+(?:\.\d*)?|\.\d+)([smhd]?)",a)
+            if not m:raise ValueError(a)
+            total+=float(m.group(1))*units.get(m.group(2),1)
+        time.sleep(total);return 0
+    except ValueError as exc:return usage("sleep: invalid time interval: {}".format(exc))
+
+
+def applet_split(args):
+    lines=1000;bytes_count=None;prefix="x";digits=2;suffix="aa";files=[];i=0
+    while i<len(args):
+        a=args[i]
+        if a in ("-l","--lines","-b","--bytes"):
+            i+=1
+            if i>=len(args):return usage("split: missing size")
+            if a in ("-l","--lines"):lines=int(args[i])
+            else:bytes_count=int(args[i])
+        elif a in ("-a","--suffix-length"):
+            i+=1
+            if i>=len(args):return usage("split: missing suffix length")
+            digits=int(args[i])
+        elif a in ("-d","--numeric-suffixes"):suffix="num"
+        elif a.startswith("--additional-suffix="):suffix=a.split("=",1)[1]
+        elif a in ("--help","-h"):print("Usage: split [-l N|-b SIZE] [-d] [-a N] [FILE [PREFIX]]");return 0
+        elif a=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        elif a.startswith("-"):return usage("split: invalid option: {}".format(a))
+        else:files.append(a)
+        i+=1
+    if len(files)>2:return usage("split: too many operands")
+    source=files[0] if files else "-";prefix=files[1] if len(files)>1 else prefix
+    try:
+        data=read_file(source);chunks=[]
+        if bytes_count is not None:
+            n=int(bytes_count)
+            if n<=0:return usage("split: invalid byte count")
+            chunks=[data[x:x+n] for x in range(0,len(data),n)]
+        else:
+            n=lines
+            if n<=0:return usage("split: invalid line count")
+            chunks=data.splitlines(keepends=True)
+            chunks=[b"".join(chunks[x:x+n]) for x in range(0,len(chunks),n)]
+        for idx,chunk in enumerate(chunks):
+            if suffix=="num":tail=str(idx).zfill(digits)
+            else:
+                num=idx; chars=""
+                for _ in range(digits):chars=chr(97+num%26)+chars;num//=26
+                tail=chars
+            with open(prefix+tail+suffix if suffix not in ("aa","num") else prefix+tail,"wb") as f:f.write(chunk)
+        return 0
+    except (OSError,ValueError) as exc:error("split: {}".format(exc));return 1
+
+
+def applet_stdbuf(args):
+    if args and args[0] in ("--help","-h"):print("Usage: stdbuf OPTION... COMMAND [ARG...]");return 0
+    if args and args[0]=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+    env=dict(os.environ);i=0
+    while i < len(args):
+        a=args[i]
+        m=re.fullmatch(r"-([ioe])(.+)",a)
+        if m:
+            env["_STDBUF_"+m.group(1).upper()] = m.group(2)
+            i += 1
+            continue
+        break
+    command=args[i:]
+    if not command:return usage("stdbuf: missing command")
+    # GNU stdbuf relies on libstdbuf.so; locate it rather than silently pretending to buffer.
+    candidates=("/usr/lib/coreutils/libstdbuf.so","/usr/libexec/coreutils/libstdbuf.so","/usr/lib/x86_64-linux-gnu/coreutils/libstdbuf.so")
+    lib=next((p for p in candidates if os.path.isfile(p)),None)
+    if lib is None:return usage("stdbuf: libstdbuf.so not found; buffering control is unavailable")
+    env["LD_PRELOAD"]=(lib+(" "+env["LD_PRELOAD"] if env.get("LD_PRELOAD") else ""))
+    try:os.execvpe(command[0],command,env)
+    except OSError as exc:error("stdbuf: {}".format(exc));return 127 if isinstance(exc,FileNotFoundError) else 126
+
+
+def applet_stty(args):
+    import termios
+    if args and args[0] in ("--help","-h"):print("Usage: stty [SETTING]...");return 0
+    if args and args[0]=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+    try:
+        fd=0
+        if not os.isatty(fd):return usage("stty: standard input: Inappropriate ioctl for device")
+        attrs=termios.tcgetattr(fd)
+        if not args:
+            print("speed {} baud; rows {}; columns {}".format(termios.cfgetispeed(attrs) if hasattr(termios,"cfgetispeed") else attrs[4],os.get_terminal_size(fd).lines,os.get_terminal_size(fd).columns));return 0
+        for a in args:
+            if a=="sane":termios.tcsetattr(fd,termios.TCSANOW,termios.tcgetattr(fd))
+            elif a=="-echo":attrs[3]&=~termios.ECHO
+            elif a=="echo":attrs[3]|=termios.ECHO
+            elif a=="-icanon":attrs[3]&=~termios.ICANON
+            elif a=="icanon":attrs[3]|=termios.ICANON
+            elif a=="raw":attrs[3]&=~(termios.ICANON|termios.ECHO);attrs[1]&=~termios.OPOST
+            elif a=="-raw":attrs[3]|=termios.ICANON|termios.ECHO;attrs[1]|=termios.OPOST
+            else:return usage("stty: unsupported setting: {}".format(a))
+        termios.tcsetattr(fd,termios.TCSANOW,attrs);return 0
+    except (OSError,ValueError) as exc:error("stty: {}".format(exc));return 1
+
+
+def applet_sum(args):
+    sysv=False;files=[]
+    for a in args:
+        if a in ("-s","--sysv"):sysv=True
+        elif a in ("-r","--bsd"):sysv=False
+        elif a in ("--help","-h"):print("Usage: sum [-r|-s] [FILE...]");return 0
+        elif a=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        elif a.startswith("-") and a!="-":return usage("sum: invalid option: {}".format(a))
+        else:files.append(a)
+    if not files:files=["-"]
+    status=0
+    for name in files:
+        try:
+            data=read_file(name)
+            if sysv:
+                checksum=sum(data)%65536;blocks=(len(data)+511)//512
+                print("{:05d} {} {}".format(checksum,blocks,name))
+            else:
+                checksum=0
+                for b in data:checksum=((checksum>>1)|((checksum&1)<<15));checksum=(checksum+b)&0xffff
+                print("{:05d} {} {}".format(checksum,(len(data)+1023)//1024,name))
+        except OSError as exc:error("sum: {}: {}".format(name,exc));status=1
+    return status
+
+
+def applet_tac(args):
+    separator="\n";files=[]
+    for a in args:
+        if a in ("-b","-r"):pass
+        elif a in ("-s","--separator"):return usage("tac: -s requires a separator argument (not implemented)")
+        elif a in ("--help","-h"):print("Usage: tac [FILE...]");return 0
+        elif a=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        elif a.startswith("-") and a!="-":return usage("tac: invalid option: {}".format(a))
+        else:files.append(a)
+    if not files:files=["-"]
+    status=0
+    for name in files:
+        try:
+            data=read_file(name);lines=data.splitlines(keepends=True);output=b"".join(reversed(lines));output_bytes(output)
+        except OSError as exc:error("tac: {}: {}".format(name,exc));status=1
+    return status
+
+
+def applet_tee(args):
+    append=False;files=[]
+    for a in args:
+        if a in ("-a","--append"):append=True
+        elif a in ("-i","--ignore-interrupts"):pass
+        elif a in ("--help","-h"):print("Usage: tee [-a] [FILE...]");return 0
+        elif a=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        elif a.startswith("-") and a!="-":return usage("tee: invalid option: {}".format(a))
+        else:files.append(a)
+    streams=[];status=0
+    try:
+        for p in files:streams.append(open(p,"ab" if append else "wb"))
+        while True:
+            chunk=sys.stdin.buffer.read(65536)
+            if not chunk:break
+            sys.stdout.buffer.write(chunk)
+            for f in streams:f.write(chunk)
+        sys.stdout.buffer.flush()
+        for f in streams:f.flush()
+    except OSError as exc:error("tee: {}".format(exc));status=1
+    finally:
+        for f in streams:f.close()
+    return status
+
+
+def applet_test(args):
+    if args and args[0] in ("--help","-h"):print("Usage: test EXPRESSION");return 0
+    if args and args[0]=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+    if args and args[0]=="[":
+        if args[-1:]!=["]"]:return usage("[: missing ]")
+        args=args[1:-1]
+    def evaluate(a):
+        if not a:return False
+        if len(a)==1:return bool(a[0])
+        if len(a)==2:
+            op,x=a
+            if op=="-n":return len(x)>0
+            if op=="-z":return len(x)==0
+            if op in ("-e","-a"):return os.path.exists(x)
+            if op=="-f":return os.path.isfile(x)
+            if op=="-d":return os.path.isdir(x)
+            if op=="-L" or op=="-h":return os.path.islink(x)
+            if op=="-r":return os.access(x,os.R_OK)
+            if op=="-w":return os.access(x,os.W_OK)
+            if op=="-x":return os.access(x,os.X_OK)
+            if op=="-s":return os.path.getsize(x)>0 if os.path.exists(x) else False
+            if op=="-t":return os.isatty(int(x))
+        if len(a)==3:
+            x,op,y=a
+            if op=="=":return x==y
+            if op=="!=":return x!=y
+            if op in ("-eq","-ne","-gt","-ge","-lt","-le"):
+                try:xn,yn=int(x),int(y)
+                except ValueError:raise ValueError("integer expression expected")
+                return {"-eq":xn==yn,"-ne":xn!=yn,"-gt":xn>yn,"-ge":xn>=yn,"-lt":xn<yn,"-le":xn<=yn}[op]
+        if len(a)==3 and a[1] in ("-a","-o"):return evaluate(a[:1]) and evaluate(a[2:]) if a[1]=="-a" else evaluate(a[:1]) or evaluate(a[2:])
+        if len(a)>=3 and a[0]=="!":return not evaluate(a[1:])
+        if len(a)>=3 and a[0]=="( " and a[-1]==" )":return evaluate(a[1:-1])
+        raise ValueError("invalid expression")
+    try:return 0 if evaluate(args) else 1
+    except (ValueError,OSError) as exc:error("test: {}".format(exc));return 2
+
+
+def applet_truncate(args):
+    size=None;reference=None;no_create=False;paths=[];i=0
+    while i<len(args):
+        a=args[i]
+        if a in ("-s","--size"):
+            i+=1
+            if i>=len(args):return usage("truncate: missing size")
+            size=args[i]
+        elif a.startswith("--size="):size=a.split("=",1)[1]
+        elif a in ("-r","--reference"):
+            i+=1
+            if i>=len(args):return usage("truncate: missing reference")
+            reference=args[i]
+        elif a in ("-c","--no-create"):no_create=True
+        elif a in ("--help","-h"):print("Usage: truncate [-c] [-s SIZE] FILE...");return 0
+        elif a=="--version":print("{} {}".format(PROGRAM,VERSION));return 0
+        elif a.startswith("-"):return usage("truncate: invalid option: {}".format(a))
+        else:paths.append(a)
+        i+=1
+    if not paths:return usage("truncate: missing file operand")
+    if size is None and reference is None:return usage("truncate: you must specify either --size or --reference")
+    try:
+        if reference:size=os.path.getsize(reference)
+        m=re.fullmatch(r"([+-]?\d+)([KMGTP]?)",size);units={"":1,"K":1024,"M":1024**2,"G":1024**3,"T":1024**4,"P":1024**5}
+        if not m:raise ValueError("invalid size")
+        target=int(m.group(1))*units[m.group(2)]
+    except (OSError,ValueError) as exc:error("truncate: {}".format(exc));return 1
+    status=0
+    for p in paths:
+        try:
+            if not os.path.exists(p) and no_create:continue
+            if not os.path.exists(p):open(p,"wb").close()
+            with open(p,"r+b") as f:
+                if target>=0:f.truncate(target)
+                else:f.truncate(max(0,os.path.getsize(p)+target))
+        except OSError as exc:error("truncate: {}: {}".format(p,exc));status=1
+    return status
+
+
+def applet_tsort(args):
+    files=[a for a in args if not a.startswith("-")]
+    if "--help" in args or "-h" in args:print("Usage: tsort [FILE]");return 0
+    if "--version" in args:print("{} {}".format(PROGRAM,VERSION));return 0
+    tokens=_text_input(files).split()
+    if len(tokens)%2:return usage("tsort: input contains an odd number of tokens")
+    edges={};indeg={};order=[]
+    for a,b in zip(tokens[::2],tokens[1::2]):
+        edges.setdefault(a,set()).add(b);edges.setdefault(b,set());indeg.setdefault(a,0);indeg.setdefault(b,0)
+        if b not in edges[a]:indeg[b]+=1
+    ready=[x for x in indeg if indeg[x]==0]
+    while ready:
+        x=ready.pop(0);order.append(x)
+        for y in edges[x]:
+            indeg[y]-=1
+            if indeg[y]==0:ready.append(y)
+    if len(order)!=len(indeg):error("tsort: input contains a loop");return 1
+    for x in order:print(x)
+    return 0
+
+
 APPLETS = {
+    "b2sum": applet_b2sum, "chcon": applet_chcon, "chgrp": applet_chgrp,
+    "chmod": applet_chmod, "chown": applet_chown, "comm": applet_comm,
+    "csplit": applet_csplit, "dd": applet_dd, "dir": applet_dir,
+    "dircolors": applet_dircolors, "expr": applet_expr, "factor": applet_factor,
+    "fmt": applet_fmt, "hostid": applet_hostid, "install": applet_install,
+    "join": applet_join, "kill": applet_kill, "logname": applet_logname,
+    "mkfifo": applet_mkfifo, "mknod": applet_mknod, "mktemp": applet_mktemp,
+    "od": applet_od, "pathchk": applet_pathchk, "pinky": applet_pinky,
+    "pr": applet_pr, "ptx": applet_ptx, "runcon": applet_runcon,
+    "seq": applet_seq, "sha512sum": applet_sha512sum, "shred": applet_shred,
+    "shuf": applet_shuf, "sleep": applet_sleep, "split": applet_split,
+    "stdbuf": applet_stdbuf, "stty": applet_stty, "sum": applet_sum,
+    "tac": applet_tac, "tee": applet_tee, "test": applet_test,
+    "truncate": applet_truncate, "tsort": applet_tsort, "users": applet_users,
+    "vdir": applet_vdir, "who": applet_who,
     "base32": applet_base32,
     "base64": applet_base64,
     "basenc": applet_basenc,
