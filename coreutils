@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Py-Coreutils
-# Version: 0.8.0
+# Version: 0.9.0
 # Minimum Python: 3.8
 # Standard-library-only, BusyBox-inspired multicall utility.
 
